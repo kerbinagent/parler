@@ -239,11 +239,13 @@ function listContent() {
     if (!sessionView && state.filter !== 'all' && item.kind !== state.filter) continue;
     const key = sessionView ? item.address : item.id;
     const title = item.title || (sessionView ? item.address : 'Conversation');
-    const subtitle = sessionView
-      ? clientDisplay(item) + (item.host_label ? ' · ' + item.host_label : '') + ' · ' + presenceDisplay(item)
-      : item.last_message?.text?.trim()
-        ? nameFor(item.last_message.from, item) + ' · ' + item.last_message.text.trim()
-        : item.kind === 'group' ? (item.members?.length ?? 0) + ' participants' : 'Direct chat';
+    const preview = item.last_message?.text?.trim();
+    let subtitle = 'Direct chat';
+    if (sessionView) {
+      subtitle = clientDisplay(item) + (item.host_label ? ' · ' + item.host_label : '') + ' · ' + presenceDisplay(item);
+    } else if (item.membership === 'discoverable') subtitle = 'Discoverable group';
+    else if (preview) subtitle = nameFor(item.last_message.from, item) + ' · ' + preview;
+    else if (item.kind === 'group') subtitle = (item.members?.length ?? 0) + ' participants';
     const extra = sessionView
       ? [item.task_summary, item.address]
       : (item.members ?? []).map(member => nameFor(member, item));
@@ -312,7 +314,10 @@ function selectedChat() {
 }
 
 function chatSummary(chat) {
-  return chat.kind === 'group' ? 'Group · ' + (chat.members?.length ?? 0) + ' participants' : 'Direct chat';
+  if (chat.kind !== 'group') return 'Direct chat';
+  const label = chat.membership === 'discoverable' ? 'Discoverable group' : 'Group';
+  const count = chat.members?.length ?? 0;
+  return label + ' · ' + count + (count === 1 ? ' participant' : ' participants');
 }
 
 function renderSelection() {
@@ -327,7 +332,7 @@ function renderSelection() {
     state.selectionKey = '';
     get('content-title').textContent = showingChat ? 'Your conversations' : 'Enrolled sessions';
     get('content-empty-caption').textContent = showingChat
-      ? 'Direct messages and group chats appear here as they reach this host.'
+      ? 'Local conversations and discoverable groups appear here.'
       : 'The session directory updates as agents enroll with Parler.';
     updateDetails(null);
     return;
@@ -525,7 +530,7 @@ function latestButton() {
 function renderHistory(thread, { follow = false } = {}) {
   if (thread !== state.thread) return;
   const chat = selectedChat();
-  const signature = JSON.stringify([thread.id, thread.ready, thread.next, thread.error, thread.loadingEarlier,
+  const signature = JSON.stringify([thread.id, chat?.membership, thread.ready, thread.next, thread.error, thread.loadingEarlier,
     thread.messages.map(message => [messageKey(message), message.status, nameFor(message.from, chat)])]);
   if (signature === thread.rendered) {
     latestButton();
@@ -543,7 +548,10 @@ function renderHistory(thread, { follow = false } = {}) {
     fragment.append(earlier);
   }
   if (thread.error || !thread.messages.length) {
-    fragment.append(node('p', 'history-notice', thread.error || (thread.ready ? 'No messages in this conversation yet.' : 'Loading messages…')));
+    const emptyHistory = chat?.membership === 'discoverable'
+      ? 'Messages received by this host will appear here.'
+      : 'No messages in this conversation yet.';
+    fragment.append(node('p', 'history-notice', thread.error || (thread.ready ? emptyHistory : 'Loading messages…')));
   }
   let previousDay;
   let previousAuthor;

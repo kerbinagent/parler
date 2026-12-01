@@ -124,6 +124,18 @@ async function pair(a, b) {
   return { aToB: bInvitation, bToA: aInvitation };
 }
 
+async function signInConsole(node) {
+  const url = node.daemon.uiUrl;
+  const { token } = await ok(node, 'POST', '/local/ui/token', {});
+  const login = await fetch(url + '/api/login', {
+    method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+    body: JSON.stringify({ token }),
+  });
+  assert.equal(login.status, 200);
+  const { session } = await login.json();
+  return { session, headers: { authorization: 'Bearer ' + session } };
+}
+
 async function register(node, client, title, nativeId = randomUUID()) {
   const result = await cli(node, ['session', 'register', '--client', client, '--native-id', nativeId,
     '--workspace', node.workspace, '--title', title, '--project-label', 'parler']);
@@ -687,14 +699,7 @@ test('the loopback console shows sessions and one copy of each direct and group 
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal((await fetch(url + '/api/overview')).status, 401);
   assert.equal((await local(node, 'POST', '/local/ui/token', {}, first.token)).status, 403);
-  const token = await ok(node, 'POST', '/local/ui/token', {});
-  const login = await fetch(url + '/api/login', {
-    method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
-    body: JSON.stringify({ token: token.token }),
-  });
-  assert.equal(login.status, 200);
-  const browser = await login.json();
-  const headers = { authorization: 'Bearer ' + browser.session };
+  const { session, headers } = await signInConsole(node);
   const overview = await fetch(url + '/api/overview', { headers }).then(response => response.json());
   assert.deepEqual(overview.sessions.map(session => session.address).sort(), [first.address, second.address, third.address].sort());
   assert.equal(overview.conversations.length, 2);
@@ -703,13 +708,50 @@ test('the loopback console shows sessions and one copy of each direct and group 
     assert.equal(chat.message_count, 1);
     assert.equal(history.messages.length, 1);
     assert.equal(history.messages[0].body.text, chat.kind === 'group' ? 'Group handoff' : 'Private handoff');
-    for (const secret of [first.token, second.token, third.token, browser.session]) {
+    for (const secret of [first.token, second.token, third.token, session]) {
       assert.ok(!JSON.stringify(history).includes(secret));
       assert.ok(!JSON.stringify(overview).includes(secret));
     }
   }
   const received = await ok(node, 'GET', '/local/messages', undefined, second.token);
   assert.equal(received.messages.length, 2);
+});
+
+test('the console shows advertised open rooms before any local session joins', { timeout: 20_000 }, async t => {
+  const [a, b] = await fixture(t);
+  await pair(a, b);
+  const owner = await register(a, 'agy', 'Room owner');
+  const reviewer = await register(a, 'claude-code', 'Local reviewer');
+  const openRoom = await ok(a, 'POST', '/local/groups', {
+    title: 'Open review', members: [reviewer.address], open: true,
+  }, owner.token);
+  const privateRoom = await ok(a, 'POST', '/local/groups', {
+    title: 'Private review', members: [reviewer.address],
+  }, owner.token);
+  await ok(a, 'POST', '/local/messages', {
+    group_id: openRoom.id, kind: 'message', body: { text: 'History retained on the room host.' },
+  }, owner.token);
+
+  const url = b.daemon.uiUrl;
+  const { headers } = await signInConsole(b);
+  const overview = () => fetch(url + '/api/overview', { headers }).then(response => response.json());
+  const openId = 'group-' + openRoom.id;
+  const privateId = 'group-' + privateRoom.id;
+  const initial = await waitFor(async () => {
+    const payload = await overview();
+    return payload.conversations.some(chat => chat.id === openId) && payload;
+  }, 'open room announcement on the host without a participant');
+  const chat = initial.conversations.find(item => item.id === openId);
+  assert.equal(chat.membership, 'discoverable');
+  assert.equal(chat.message_count, 0);
+  assert.ok(initial.sessions.every(session => !session.address.startsWith(b.info.node_id + '/')));
+  assert.ok(!initial.conversations.some(item => item.id === privateId));
+  assert.deepEqual(await fetch(url + '/api/conversations/' + openId, { headers }).then(response => response.json()), { messages: [] });
+  assert.equal((await fetch(url + '/api/conversations/' + privateId, { headers })).status, 404);
+
+  const visitor = await register(b, 'agy', 'New participant');
+  await ok(b, 'POST', '/local/groups/actions', { group: openRoom.title, action: 'join' }, visitor.token);
+  assert.equal((await overview()).conversations.find(item => item.id === openId).membership, 'joined');
 });
 
 test('local mail works without the configured network interface and its listener recovers later', { timeout: 20_000 }, async t => {

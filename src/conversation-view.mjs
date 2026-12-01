@@ -53,6 +53,7 @@ export function createConversationView({ store, groups, label, peerLabel }) {
       const id = groupId(room.id);
       chats.set(id, {
         id, kind: 'group', title: room.title, members: [...room.members], aliases: room.aliases,
+        membership: room.membership,
         last_message: null, updated_at: null, message_count: 0,
       });
     }

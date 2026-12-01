@@ -102,7 +102,10 @@ test('room snapshots honor pairing visibility and replicate only newer authentic
   assert.equal(replica.groups.find(invited, 'Private review').membership, 'joined');
   assert.equal(replica.groups.find(guest, 'Public review').membership, 'discoverable');
   assert.throws(() => replica.groups.find(guest, 'Private review'), { code: 'NOT_FOUND' });
-  assert.deepEqual(replica.groups.hostRooms().map(room => room.id), [privateRoom.id]);
+  assert.deepEqual(Object.fromEntries(replica.groups.hostRooms().map(room => [room.id, room.membership])), {
+    [privateRoom.id]: 'joined',
+    [openRoom.id]: 'discoverable',
+  });
   assert.throws(() => authority.groups.readPeer(fromB, privateRoom.id, owner.address), { code: 'FORBIDDEN' });
   assert.throws(() => authority.groups.readPeer(fromB, privateRoom.id, guest.address), { code: 'NOT_FOUND' });
 

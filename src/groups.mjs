@@ -328,8 +328,22 @@ export class Groups {
   }
 
   hostRooms() {
-    return this.db.prepare(`SELECT g.record FROM managed_groups g
-      WHERE EXISTS (SELECT 1 FROM json_each(g.record,'$.members') m JOIN sessions s ON m.value=? || '/' || s.id)
-      ORDER BY g.id`).all(this.nodeId).map(row => JSON.parse(row.record));
+    const rows = this.db.prepare(`WITH rooms AS (
+      SELECT g.id, g.authority, g.record, EXISTS (
+        SELECT 1 FROM json_each(g.record,'$.members') m JOIN sessions s ON m.value=? || '/' || s.id
+      ) AS has_local_member FROM managed_groups g
+    )
+    SELECT authority, record, has_local_member FROM rooms
+    WHERE has_local_member OR json_extract(record,'$.open')=1 ORDER BY id`).all(this.nodeId);
+    const visible = [];
+    for (const row of rows) {
+      const room = JSON.parse(row.record);
+      if (!row.has_local_member && row.authority !== this.nodeId) {
+        const peer = this.peerFor(row.authority);
+        if (!peer || !permits(peer.allowed_sources, address(room.owner).sessionId)) continue;
+      }
+      visible.push({ ...room, membership: row.has_local_member ? 'joined' : 'discoverable' });
+    }
+    return visible;
   }
 }

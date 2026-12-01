@@ -62,7 +62,7 @@ In another terminal, run `~/.local/bin/parler info`. Restart or resume client se
 
 When the daemon starts, it reports its browser address on `127.0.0.1` at a port assigned for that run. An interactive launch also displays a one-time sign-in link. Open it in a browser on the same host. Run `parler ui` from an interactive terminal to display a fresh link, including when the daemon runs as a background service.
 
-The console shows enrolled sessions from the host and its paired directory. It displays the direct and group conversations retained by that daemon, with search, participant details, and live refresh. Browsing a conversation leaves mail handling to its enrolled sessions. The sign-in code expires after 15 minutes and can be used once. Each daemon has its own console and browser session.
+The console shows enrolled sessions and discoverable groups from the paired directory, including open rooms that local sessions can join. Chat history comes from messages retained by the daemon serving the console. Search, participant details, and live refresh are available in the browser. Browsing a conversation leaves mail handling to its enrolled sessions. The sign-in code expires after 15 minutes and can be used once.
 
 ## Start two hosts
 
