@@ -186,6 +186,20 @@ test('notices are throttled, never contain bodies, and Stop continuation is boun
   assert.equal(ctx.store.pendingNotice(recipient.session_id, { event: 'Stop' }).message_ids.length, 0);
 });
 
+test('an existing mailbox gains wake notices on upgrade and leased messages remain unavailable', t => {
+  const ctx = setup(t), recipient = session(ctx.store);
+  const existing = inbox(ctx, recipient);
+  ctx.store.db.exec('ALTER TABLE messages DROP COLUMN wake_notified');
+  ctx.restart();
+  const notice = ctx.store.pendingWakeIds(recipient.session_id);
+  assert.equal(notice.wake_ids.length, 1);
+  const [leased] = ctx.store.receive(recipient.session_id, { leaseSeconds: 1 }).messages;
+  assert.equal(leased.id, existing.id);
+  assert.deepEqual(ctx.store.pendingWakeIds(recipient.session_id), { wake_ids: [] });
+  ctx.advance(1001);
+  assert.deepEqual(ctx.store.pendingWakeIds(recipient.session_id), notice);
+});
+
 test('discovery checks ownership, replaces complete snapshots, ignores old revisions and exposes stale records', t => {
   const ctx = setup(t), local = session(ctx.store, 'migration', { title: 'Migration research', tags: ['database'] });
   const record = ctx.store.listLocalSessions()[0];

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { initState, loadConfig, writePrivateJson } from '../src/config.mjs';
 import { privateHost } from '../src/common.mjs';
+import { AGY_HOOK_EVENTS } from '../src/hooks.mjs';
 
 const repository = fileURLToPath(new URL('../', import.meta.url));
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
@@ -26,26 +27,34 @@ export function installLocal(options = {}) {
   if (existing && (existing.network_mode !== networkMode || existing.listen !== listen || existing.port !== port)) throw new Error('Existing state uses different network settings; select another state directory or update its configuration explicitly');
   const writes = [];
   const backups = [];
-  for (const [client, target] of [
+  const hookTargets = [
     ['codex', join(options.codexHome ?? process.env.CODEX_HOME ?? join(home, '.codex'), 'hooks.json')],
     ['claude-code', join(options.claudeHome ?? process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'settings.json')],
-  ]) {
-    if (existsSync(target) && (!lstatSync(target).isFile() || lstatSync(target).isSymbolicLink())) throw new Error(`Refusing non-regular configuration: ${target}`);
-    const document = existsSync(target) ? JSON.parse(readFileSync(target, 'utf8')) : {};
+  ];
+  if (options.agy) hookTargets.push(['agy', join(home, '.gemini', 'config', 'hooks.json')]);
+  for (const [client, target] of hookTargets) {
+    const stat = lstatSync(target, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) throw new Error(`Refusing non-regular configuration: ${target}`);
+    const original = stat ? readFileSync(target, 'utf8') : undefined;
+    const document = original === undefined ? {} : JSON.parse(original.replace(/^\uFEFF/, ''));
     if (!document || typeof document !== 'object' || Array.isArray(document)) throw new Error(`Invalid configuration: ${target}`);
     if (document.disableAllHooks === true) throw new Error(`Hooks are explicitly disabled in ${target}; enable them before installing`);
-    document.hooks ??= {};
-    if (!document.hooks || typeof document.hooks !== 'object' || Array.isArray(document.hooks)) throw new Error(`Invalid hooks object in ${target}`);
-    const command = `${quote(process.execPath)} ${quote(join(repository, 'bin/parler-hook.mjs'))} --client ${client} --state ${quote(stateDir)}`;
-    for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd']) {
-      document.hooks[event] ??= [];
-      if (!Array.isArray(document.hooks[event])) throw new Error(`Invalid ${event} hook list in ${target}`);
-      if (!document.hooks[event].some(group => group.hooks?.some(hook => hook.command === command))) {
-        document.hooks[event].push({ hooks: [{ type: 'command', command, timeout: 3 }] });
-      }
+    const agy = client === 'agy';
+    const key = agy ? 'parler' : 'hooks';
+    const hooks = document[key] ??= {};
+    if (typeof hooks !== 'object' || Array.isArray(hooks)) throw new Error(`Invalid hooks object in ${target}`);
+    const prefix = `${quote(process.execPath)} ${quote(join(repository, 'bin/parler-hook.mjs'))} --client ${client} --state ${quote(stateDir)}`;
+    const events = agy ? AGY_HOOK_EVENTS : ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd'];
+    for (const event of events) {
+      const handlers = hooks[event] ??= [];
+      if (!Array.isArray(handlers)) throw new Error(`Invalid ${event} hook list in ${target}`);
+      const command = agy ? `${prefix} --event ${event}` : prefix;
+      const handler = { type: 'command', command, timeout: 3 };
+      const existingHandlers = agy ? handlers : handlers.flatMap(group => group?.hooks ?? []);
+      if (!existingHandlers.some(item => item?.command === command)) handlers.push(agy ? handler : { hooks: [handler] });
     }
     const content = JSON.stringify(document, null, 2) + '\n';
-    if (!existsSync(target) || readFileSync(target, 'utf8') !== content) writes.push({ target, content, json: document });
+    if (original !== content) writes.push({ target, content, json: document });
   }
   for (const [name, file] of [['parler', 'parler.mjs'], ['parlerd', 'parlerd.mjs'], ['parler-hook', 'parler-hook.mjs']]) {
     const target = join(binDir, name);
@@ -56,6 +65,7 @@ export function installLocal(options = {}) {
     if (!existsSync(target) || readFileSync(target, 'utf8') !== content) writes.push({ target, content, executable: true });
   }
   const plan = { state_dir: stateDir, network_mode: networkMode, listen, port, initialize: !existing, changed_files: writes.map(item => item.target), daemon_command: `${quote(join(binDir, 'parler'))} daemon`, codex_action: 'Open /hooks in Codex and review/trust the five Parler definitions', backups };
+  if (options.agy) plan.agy_action = 'Open /hooks in Antigravity CLI to inspect the parler group, then enroll the main conversation';
   if (options.dryRun) return plan;
   if (!existing) initState({ stateDir, networkMode, listen, port, label: options.label ?? hostname() });
   for (const item of writes) {
@@ -78,8 +88,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const args = process.argv.slice(2);
     for (let i = 0; i < args.length; i++) {
       if (args[i] === '--dry-run') options.dryRun = true;
+      else if (args[i] === '--agy') options.agy = true;
       else if (values[args[i]] && args[i + 1] && !args[i + 1].startsWith('--')) options[values[args[i]]] = args[++i];
-      else throw new Error('Usage: node scripts/install-local.mjs [--state DIR --listen PRIVATE_IP --port PORT --network-mode private|tailscale --label NAME --dry-run]');
+      else throw new Error('Usage: node scripts/install-local.mjs [--state DIR --listen PRIVATE_IP --port PORT --network-mode private|tailscale --label NAME --agy --dry-run]');
     }
     console.log(JSON.stringify(installLocal(options), null, 2));
   } catch (error) { console.error(error.message); process.exitCode = 1; }

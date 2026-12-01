@@ -2,14 +2,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { mkdirSync, chmodSync, lstatSync, realpathSync, openSync, closeSync, readSync, fsyncSync, renameSync, unlinkSync, readdirSync, constants } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
-import { LIMITS, DEFAULTS, PROTOCOL, fail, identifier, address, sessionPatch, validateEnvelope, validateAdmissionTime, canonicalJson, cleanText } from './common.mjs';
+import { LIMITS, DEFAULTS, PROTOCOL, INTEGRATED_CLIENTS, MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, fail, identifier, address, groupId, groupRoster, sessionPatch, validateEnvelope, validateAdmissionTime, canonicalJson, cleanText } from './common.mjs';
 
 const iso = value => new Date(value).toISOString();
 const secret = () => randomBytes(32).toString('base64url');
 const json = value => JSON.stringify(value);
 const parse = value => JSON.parse(value);
 const emptyNotice = () => ({ message_ids: [], attachment_count: 0 });
-const clients = ['codex', 'claude-code', 'other'];
+const clients = [...INTEGRATED_CLIENTS, 'other'];
 
 function privateDirectory(path) {
   mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -54,13 +54,16 @@ export class Store {
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, client TEXT NOT NULL, native TEXT NOT NULL, token TEXT UNIQUE NOT NULL, record TEXT NOT NULL, last_notice INTEGER NOT NULL DEFAULT 0, stop_used INTEGER NOT NULL DEFAULT 0, UNIQUE(client,native));
+      CREATE TABLE IF NOT EXISTS chat_groups (owner TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, id TEXT NOT NULL, roster TEXT NOT NULL, PRIMARY KEY(owner,id));
       CREATE TABLE IF NOT EXISTS snapshots (peer TEXT PRIMARY KEY, revision INTEGER NOT NULL, record TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS reservations (id TEXT PRIMARY KEY, session TEXT NOT NULL, bytes INTEGER NOT NULL, host_bytes INTEGER NOT NULL, created INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS messages (key TEXT PRIMARY KEY, id TEXT NOT NULL, sender TEXT NOT NULL, owner TEXT NOT NULL, direction TEXT NOT NULL, envelope TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, expires INTEGER NOT NULL, retain INTEGER NOT NULL, lease INTEGER, delivery_token TEXT, announced INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL, error TEXT, acknowledged INTEGER, UNIQUE(direction,sender,id));
+      CREATE TABLE IF NOT EXISTS messages (key TEXT PRIMARY KEY, id TEXT NOT NULL, sender TEXT NOT NULL, owner TEXT NOT NULL, direction TEXT NOT NULL, envelope TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, expires INTEGER NOT NULL, retain INTEGER NOT NULL, lease INTEGER, delivery_token TEXT, announced INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL, error TEXT, acknowledged INTEGER, wake_notified INTEGER NOT NULL DEFAULT 0, UNIQUE(direction,sender,id));
       CREATE INDEX IF NOT EXISTS inbox_owner ON messages(owner,direction,status);
+      CREATE INDEX IF NOT EXISTS group_outbox ON messages(owner,json_extract(envelope,'$.group.message_id')) WHERE direction='outbox';
       CREATE TABLE IF NOT EXISTS attachments (message_key TEXT NOT NULL REFERENCES messages(key) ON DELETE CASCADE, id TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL, descriptor TEXT NOT NULL, PRIMARY KEY(message_key,id));
       CREATE TABLE IF NOT EXISTS tombstones (key TEXT PRIMARY KEY, id TEXT NOT NULL, sender TEXT NOT NULL, digest TEXT NOT NULL, receipt TEXT NOT NULL, until_at INTEGER NOT NULL);`);
     if (!this.db.prepare('PRAGMA table_info(reservations)').all().some(column => column.name === 'host_bytes')) this.db.exec('ALTER TABLE reservations ADD COLUMN host_bytes INTEGER NOT NULL DEFAULT 0; UPDATE reservations SET host_bytes=bytes');
+    if (!this.db.prepare('PRAGMA table_info(messages)').all().some(column => column.name === 'wake_notified')) this.db.exec('ALTER TABLE messages ADD COLUMN wake_notified INTEGER NOT NULL DEFAULT 0');
     const existing = this.db.prepare('SELECT value FROM meta WHERE key=?').get('node_id');
     if (existing && existing.value !== this.nodeId) { this.db.close(); fail('WRONG_NODE', 'Store belongs to a different node'); }
     this.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run('node_id', this.nodeId);
@@ -108,7 +111,7 @@ export class Store {
     return record;
   }
   checkRecord(record) {
-    if (Buffer.byteLength(json(this.publicRecord(record))) > this.limits.sessionRecordBytes) fail('LIMIT_EXCEEDED', 'Session record exceeds metadata limit', 413);
+    if (Buffer.byteLength(json(this.advertisedRecord(this.publicRecord(record)))) > this.limits.sessionRecordBytes) fail('LIMIT_EXCEEDED', 'Session record exceeds metadata limit', 413);
   }
   saveSession(record) { this.checkRecord(record); this.db.prepare('UPDATE sessions SET record=? WHERE id=?').run(json(record), record.session_id); }
   getSession(id) {
@@ -129,6 +132,7 @@ export class Store {
   }
   touchSession(id, event) {
     const record = this.getSession(id);
+    if (record.client_kind === 'agy' && record.presence === 'closed') return record;
     const activity = event === 'Stop' ? 'idle' : ['UserPromptSubmit', 'PreToolUse', 'PostToolUse'].includes(event) ? 'working' : 'unknown';
     Object.assign(record, { presence: 'online', activity, last_seen_at: iso(this.now()), updated_at: iso(this.now()) });
     this.saveSession(record);
@@ -151,10 +155,15 @@ export class Store {
     if (peerId !== undefined) identifier(peerId, 'peer id');
     return this.db.prepare('SELECT record FROM sessions ORDER BY id').all().map(row => parse(row.record)).filter(record => peerId === undefined || record.visible_peers.includes('*') || record.visible_peers.includes(peerId)).map(record => this.publicRecord(record));
   }
+  advertisedRecord(record) {
+    // Older v0 daemons reject a whole snapshot if a client kind is unknown.
+    if (record.client_kind === 'agy') return { ...record, client_kind: 'other', client_adapter: 'agy' };
+    return record;
+  }
   createSnapshot(peerId) {
     return this.transaction(() => {
       const revision = Number(this.db.prepare('SELECT value FROM meta WHERE key=?').get('revision').value) + 1;
-      const snapshot = { node_id: this.nodeId, revision, published_at: iso(this.now()), sessions: this.listLocalSessions(peerId) };
+      const snapshot = { node_id: this.nodeId, revision, published_at: iso(this.now()), sessions: this.listLocalSessions(peerId).map(record => this.advertisedRecord(record)) };
       if (Buffer.byteLength(json(snapshot)) > this.limits.snapshotBytes) fail('LIMIT_EXCEEDED', 'Discovery snapshot is too large', 413);
       this.db.prepare('UPDATE meta SET value=? WHERE key=?').run(String(revision), 'revision'); return snapshot;
     });
@@ -179,7 +188,8 @@ export class Store {
       // Whitelist advertised fields: native IDs, tokens, and workspace paths never enter discovery.
       const capabilities = record.capabilities;
       if (!capabilities || capabilities.protocol !== PROTOCOL) fail('INVALID_SNAPSHOT', 'Invalid session capabilities');
-      return { address: record.address, session_id: record.session_id, client_kind: record.client_kind, coordinator_role: 'main', title: patch.title, task_summary: patch.task_summary ?? '', project_label: patch.project_label ?? '', alias: patch.alias ?? '', tags: patch.tags ?? [], presence: record.presence, activity: record.activity, last_seen_at: record.last_seen_at, updated_at: record.updated_at, capabilities: { protocol: PROTOCOL, attachments: capabilities.attachments === true, file_bytes: this.safeLimit(capabilities.file_bytes), message_bytes: this.safeLimit(capabilities.message_bytes), attachment_count: this.safeLimit(capabilities.attachment_count), message_kinds: ['message', 'request', 'progress', 'result', 'error'], delivery_modes: ['hooks', 'poll'] } };
+      const clientKind = record.client_kind === 'other' && record.client_adapter === 'agy' ? 'agy' : record.client_kind;
+      return { address: record.address, session_id: record.session_id, client_kind: clientKind, coordinator_role: 'main', title: patch.title, task_summary: patch.task_summary ?? '', project_label: patch.project_label ?? '', alias: patch.alias ?? '', tags: patch.tags ?? [], presence: record.presence, activity: record.activity, last_seen_at: record.last_seen_at, updated_at: record.updated_at, capabilities: { protocol: PROTOCOL, attachments: capabilities.attachments === true, file_bytes: this.safeLimit(capabilities.file_bytes), message_bytes: this.safeLimit(capabilities.message_bytes), attachment_count: this.safeLimit(capabilities.attachment_count), message_kinds: ['message', 'request', 'progress', 'result', 'error'], delivery_modes: ['hooks', 'poll'] } };
     });
     return this.transaction(() => {
       const previous = this.db.prepare('SELECT revision FROM snapshots WHERE peer=?').get(peerId);
@@ -212,20 +222,53 @@ export class Store {
     }).filter(Boolean).sort((a, b) => b.match.score - a.match.score || Number(b.fresh) - Number(a.fresh) || Number(b.activity === 'working') - Number(a.activity === 'working') || a.address.localeCompare(b.address));
     return { sessions: matches.slice(0, limit), truncated: matches.length > limit };
   }
+  createGroup(id, { title, members } = {}) {
+    const owner = this.getSession(id);
+    if (!Array.isArray(members) || members.length >= MAX_GROUP_MEMBERS) fail('INVALID_INPUT', `Provide up to ${MAX_GROUP_MEMBERS - 1} other member addresses`);
+    cleanText(title, 'group title', 80);
+    for (const member of members) address(member);
+    const roster = { nonce: randomUUID(), title, members: [...new Set([owner.address, ...members])].sort() };
+    const group = groupRoster({ ...roster, id: groupId(roster) });
+    this.rememberGroup(id, group);
+    return group;
+  }
+  rememberGroup(owner, { id, nonce, title, members }) {
+    if (this.db.prepare('SELECT 1 FROM chat_groups WHERE owner=? AND id=?').get(owner, id)) return;
+    if (this.db.prepare('SELECT count(*) AS n FROM chat_groups WHERE owner=?').get(owner).n >= MAX_SESSION_GROUPS) {
+      fail('GROUP_LIMIT', 'Session group limit reached; forget an unused group and try again', 507, true);
+    }
+    this.db.prepare('INSERT INTO chat_groups(owner,id,roster) VALUES (?,?,?)').run(owner, id, json({ id, nonce, title, members }));
+  }
+  listGroups(owner) {
+    return { groups: this.db.prepare('SELECT roster FROM chat_groups WHERE owner=? ORDER BY rowid').all(owner).map(row => parse(row.roster)) };
+  }
+  getGroup(owner, id) {
+    const row = this.db.prepare('SELECT roster FROM chat_groups WHERE owner=? AND id=?').get(owner, identifier(id, 'group ID'));
+    if (!row) fail('NOT_FOUND', 'Group not found for this session', 404);
+    return parse(row.roster);
+  }
+  forgetGroup(owner, id) {
+    const result = this.db.prepare('DELETE FROM chat_groups WHERE owner=? AND id=?').run(owner, identifier(id, 'group ID'));
+    if (!result.changes) fail('NOT_FOUND', 'Group not found for this session', 404);
+    return { id, forgotten: true };
+  }
   hostBytes() {
     let bytes = 0;
     for (const name of readdirSync(this.blobDir)) { const stat = lstatSync(join(this.blobDir, name)); if (stat.isFile() && !stat.isSymbolicLink()) bytes += stat.size; }
     return bytes;
   }
   sessionBytes(id) { return this.db.prepare('SELECT coalesce(sum(a.bytes),0) AS n FROM attachments a JOIN messages m ON m.key=a.message_key WHERE m.owner=?').get(id).n; }
-  reserveBytes(id, total, physicalBytes = total) {
+  reserveBytes(id, total, physicalBytes = total, copies = 1) {
     this.getSession(id);
-    if (!Number.isSafeInteger(total) || total < 0 || total > this.limits.messageBytes) fail('LIMIT_EXCEEDED', 'Invalid transfer reservation size', 413);
+    if (!Number.isSafeInteger(total) || total < 0 || total > this.limits.messageBytes || !Number.isInteger(copies) || copies < 1 || copies >= MAX_GROUP_MEMBERS) {
+      fail('LIMIT_EXCEEDED', 'Invalid transfer reservation size', 413);
+    }
+    const logicalBytes = total * copies;
     return this.transaction(() => {
       const all = this.db.prepare('SELECT coalesce(sum(host_bytes),0) AS n FROM reservations').get().n;
       const own = this.db.prepare('SELECT coalesce(sum(bytes),0) AS n FROM reservations WHERE session=?').get(id).n;
-      if (this.hostBytes() + all + physicalBytes > this.limits.hostBytes || this.sessionBytes(id) + own + total > this.limits.sessionBytes) fail('QUOTA_EXCEEDED', 'Attachment storage quota exhausted', 507, true);
-      const reservation = randomUUID(); this.db.prepare('INSERT INTO reservations(id,session,bytes,host_bytes,created) VALUES (?,?,?,?,?)').run(reservation, id, total, physicalBytes, this.now()); return reservation;
+      if (this.hostBytes() + all + physicalBytes > this.limits.hostBytes || this.sessionBytes(id) + own + logicalBytes > this.limits.sessionBytes) fail('QUOTA_EXCEEDED', 'Attachment storage quota exhausted', 507, true);
+      const reservation = randomUUID(); this.db.prepare('INSERT INTO reservations(id,session,bytes,host_bytes,created) VALUES (?,?,?,?,?)').run(reservation, id, logicalBytes, physicalBytes, this.now()); return reservation;
     });
   }
   releaseReservation(id) { if (id !== undefined) this.db.prepare('DELETE FROM reservations WHERE id=?').run(identifier(id, 'reservation id')); }
@@ -233,8 +276,9 @@ export class Store {
   descriptors(row) { return this.db.prepare('SELECT descriptor FROM attachments WHERE message_key=? ORDER BY id').all(row.key).map(item => parse(item.descriptor)); }
   receipt(row) {
     const envelope = parse(row.envelope);
-    const routing = Object.fromEntries(['conversation_id', 'from', 'to', 'kind', 'reply_to', 'created_at', 'expires_at'].filter(key => envelope[key] !== undefined).map(key => [key, envelope[key]]));
-    return { ...routing, id: row.id, status: row.status, attachment_ids: this.descriptors(row).map(item => item.id), attachments: this.descriptors(row), retain_until: iso(row.retain), attempts: row.attempts, next_attempt_at: iso(row.next_attempt), ...(row.error ? { error: parse(row.error) } : {}), ...(row.acknowledged ? { acknowledged_at: iso(row.acknowledged) } : {}) };
+    const routing = Object.fromEntries(['conversation_id', 'from', 'to', 'kind', 'reply_to', 'created_at', 'expires_at', 'group'].filter(key => envelope[key] !== undefined).map(key => [key, envelope[key]]));
+    const attachments = this.descriptors(row);
+    return { ...routing, id: row.id, status: row.status, attachment_ids: attachments.map(item => item.id), attachments, retain_until: iso(row.retain), attempts: row.attempts, next_attempt_at: iso(row.next_attempt), ...(row.error ? { error: parse(row.error) } : {}), ...(row.acknowledged ? { acknowledged_at: iso(row.acknowledged) } : {}) };
   }
   checkDuplicate(direction, envelope) {
     if (!['outbox', 'inbox'].includes(direction)) fail('INVALID_INPUT', 'Invalid message direction');
@@ -258,22 +302,30 @@ export class Store {
     }
     return null;
   }
-  putMessage({ direction, envelope, stagedAttachments = [], reservationId }) {
+  putMessage({ envelope, ...options }) {
+    return this.putMessages({ ...options, envelopes: [envelope] })[0];
+  }
+  putMessages({ direction, envelopes, stagedAttachments = [], reservationId }) {
     if (!['outbox', 'inbox'].includes(direction)) fail('INVALID_INPUT', 'Invalid message direction');
-    validateEnvelope(envelope, this.limits);
-    const ownerAddress = address(direction === 'outbox' ? envelope.from : envelope.to);
+    const first = envelopes[0];
+    if (envelopes.length > 1 && direction !== 'outbox') fail('INVALID_INPUT', 'Only outbox messages can be batched');
+    validateEnvelope(first, this.limits);
+    const ownerAddress = address(direction === 'outbox' ? first.from : first.to);
     if (ownerAddress.nodeId !== this.nodeId) fail('FORBIDDEN', 'Message owner must belong to this node', 403);
     const owner = this.getSession(ownerAddress.sessionId);
-    const source = address(envelope.from);
+    const source = address(first.from);
     if (direction === 'inbox' && source.nodeId !== this.nodeId && !owner.visible_peers.includes('*') && !owner.visible_peers.includes(source.nodeId)) fail('FORBIDDEN', 'Session is not visible to sender', 403);
-    const key = this.messageKey(direction, envelope), digest = createHash('sha256').update(canonicalJson(envelope)).digest('hex');
-    const existing = this.checkDuplicate(direction, envelope);
-    if (existing) {
-      this.releaseReservation(reservationId); this.cleanupStaged(stagedAttachments);
-      return existing;
+    const manifest = first.attachments ?? [], total = manifest.reduce((sum, item) => sum + item.size_bytes, 0);
+    for (const envelope of envelopes) {
+      if (envelope.from !== first.from || canonicalJson(envelope.attachments ?? []) !== canonicalJson(manifest)) fail('INVALID_INPUT', 'Batched messages must share a sender and attachment manifest');
+      const existing = this.checkDuplicate(direction, envelope);
+      if (existing) {
+        if (envelopes.length > 1) fail('CONFLICT', 'Group delivery ID already exists', 409);
+        this.releaseReservation(reservationId); this.cleanupStaged(stagedAttachments);
+        return [existing];
+      }
+      validateAdmissionTime(envelope, this.now(), this.timing.maxTtlSeconds);
     }
-    validateAdmissionTime(envelope, this.now(), this.timing.maxTtlSeconds);
-    const manifest = envelope.attachments ?? [], total = manifest.reduce((sum, item) => sum + item.size_bytes, 0);
     if (manifest.length !== stagedAttachments.length) fail('INCOMPLETE_MESSAGE', 'Every attachment must be staged', 400);
     const stagedIds = new Set();
     for (const item of stagedAttachments) {
@@ -285,18 +337,31 @@ export class Store {
       const fd = verifyFile(item.path, expected); closeSync(fd);
     }
     let ownReservation = false;
-    if (!reservationId) { reservationId = this.reserveBytes(owner.session_id, total, stagedAttachments.reduce((sum, item) => sum + (resolve(item.path) === join(this.blobDir, item.sha256) ? 0 : item.size_bytes), 0)); ownReservation = true; }
+    if (!reservationId) {
+      const physicalBytes = stagedAttachments.reduce((sum, item) => sum + (resolve(item.path) === join(this.blobDir, item.sha256) ? 0 : item.size_bytes), 0);
+      reservationId = this.reserveBytes(owner.session_id, total, physicalBytes, envelopes.length);
+      ownReservation = true;
+    }
     try {
       const reserved = this.db.prepare('SELECT * FROM reservations WHERE id=?').get(reservationId);
-      if (!reserved || reserved.session !== owner.session_id || reserved.bytes !== total) fail('INVALID_RESERVATION', 'Invalid attachment reservation');
-      if (this.db.prepare('SELECT count(*) AS n FROM messages').get().n >= this.limits.retainedMessages) fail('QUEUE_FULL', 'Retained message limit reached', 507, true);
-      for (const item of stagedAttachments) this.promote(item);
+      if (!reserved || reserved.session !== owner.session_id || reserved.bytes !== total * envelopes.length) fail('INVALID_RESERVATION', 'Invalid attachment reservation');
       return this.transaction(() => {
-        const expires = Date.parse(envelope.expires_at), status = direction === 'outbox' ? 'queued' : 'persisted_remote';
-        this.db.prepare('INSERT INTO messages(key,id,sender,owner,direction,envelope,digest,status,expires,retain,next_attempt) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(key, envelope.id, envelope.from, owner.session_id, direction, json(envelope), digest, status, expires, expires + this.timing.retentionSeconds * 1000, this.now());
-        for (const item of manifest) this.db.prepare('INSERT INTO attachments(message_key,id,hash,bytes,descriptor) VALUES (?,?,?,?,?)').run(key, item.id, item.sha256, item.size_bytes, json(item));
+        if (this.db.prepare('SELECT count(*) AS n FROM messages').get().n + envelopes.length > this.limits.retainedMessages) fail('QUEUE_FULL', 'Retained message limit reached', 507, true);
+        if (direction === 'inbox' && first.group) this.rememberGroup(owner.session_id, first.group);
+        for (const item of stagedAttachments) this.promote(item);
+        const insertMessage = this.db.prepare('INSERT INTO messages(key,id,sender,owner,direction,envelope,digest,status,expires,retain,next_attempt) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
+        const insertAttachment = this.db.prepare('INSERT INTO attachments(message_key,id,hash,bytes,descriptor) VALUES (?,?,?,?,?)');
+        const selectMessage = this.db.prepare('SELECT * FROM messages WHERE key=?');
+        const status = direction === 'outbox' ? 'queued' : 'persisted_remote';
+        const receipts = envelopes.map(envelope => {
+          const key = this.messageKey(direction, envelope), digest = createHash('sha256').update(canonicalJson(envelope)).digest('hex');
+          const expires = Date.parse(envelope.expires_at);
+          insertMessage.run(key, envelope.id, envelope.from, owner.session_id, direction, json(envelope), digest, status, expires, expires + this.timing.retentionSeconds * 1000, this.now());
+          for (const item of manifest) insertAttachment.run(key, item.id, item.sha256, item.size_bytes, json(item));
+          return this.receipt(selectMessage.get(key));
+        });
         this.releaseReservation(reservationId);
-        return this.receipt(this.db.prepare('SELECT * FROM messages WHERE key=?').get(key));
+        return receipts;
       });
     } catch (error) {
       if (ownReservation) this.releaseReservation(reservationId);
@@ -339,6 +404,44 @@ export class Store {
     if (rows.length > 1 && new Set(rows.map(row => row.sender)).size > 1) fail('AMBIGUOUS_MESSAGE', 'Message ID is ambiguous; sender IDs must be globally unique', 409);
     return rows.find(row => row.direction === 'inbox') ?? rows[0];
   }
+  groupReplyId(owner, groupId, messageId) {
+    const rows = this.db.prepare(`SELECT id, sender, json_extract(envelope,'$.group.message_id') AS logical_id FROM messages
+      WHERE owner=? AND retain>? AND json_extract(envelope,'$.group.id')=?
+      AND (id=? OR json_extract(envelope,'$.group.message_id')=?)`)
+      .all(owner, this.now(), groupId, messageId, messageId);
+    if (!rows.length) fail('NOT_FOUND', 'Reply target is not a retained message in this group', 404);
+    const byDeliveryId = rows.filter(row => row.id === messageId);
+    const matches = byDeliveryId.length ? byDeliveryId : rows;
+    if (new Set(matches.map(row => `${row.sender}:${row.logical_id}`)).size > 1) fail('AMBIGUOUS_MESSAGE', 'Group reply ID is ambiguous. Use the individual delivery ID.', 409);
+    return matches[0].logical_id;
+  }
+  groupOutboxRows(owner, messageId) {
+    return this.db.prepare(`SELECT * FROM messages WHERE owner=? AND direction='outbox' AND retain>?
+      AND json_extract(envelope,'$.group.message_id')=? ORDER BY rowid`).all(owner, this.now(), messageId);
+  }
+  groupMessageStatus(owner, messageId) {
+    const rows = this.groupOutboxRows(owner, messageId);
+    if (!rows.length) return null;
+    const envelope = parse(rows[0].envelope);
+    const { from, group, kind, conversation_id, created_at, expires_at, attachments } = envelope;
+    const byRecipient = new Map();
+    for (const row of rows) {
+      this.expireStatus(row);
+      const to = parse(row.envelope).to;
+      byRecipient.set(to, {
+        to, id: row.id, status: row.status, attempts: row.attempts, retain_until: iso(row.retain),
+        next_attempt_at: iso(row.next_attempt),
+        ...(row.error ? { error: parse(row.error) } : {}),
+        ...(row.acknowledged ? { acknowledged_at: iso(row.acknowledged) } : {}),
+      });
+    }
+    const deliveries = group.members.filter(member => member !== from).map(to => byRecipient.get(to) ?? { to, status: 'retention_ended' });
+    const status = deliveries.every(delivery => delivery.status === deliveries[0].status) ? deliveries[0].status : 'mixed';
+    return {
+      id: messageId, conversation_id, from, kind, created_at, expires_at, group, status, attachments,
+      attachment_ids: attachments.map(item => item.id), retain_until: iso(Math.max(...rows.map(row => row.retain))), deliveries,
+    };
+  }
   receive(id, { limit = 20, leaseSeconds = 60 } = {}) {
     this.getSession(id);
     if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(leaseSeconds) || leaseSeconds < 1 || leaseSeconds > 3600) fail('INVALID_INPUT', 'Invalid inbox limit or lease duration');
@@ -375,7 +478,12 @@ export class Store {
       row.status = 'expired'; row.lease = null;
     }
   }
-  messageStatus(id, messageId) { const row = this.findMessage(id, messageId); this.expireStatus(row); return this.receipt(row); }
+  messageStatus(id, messageId) {
+    identifier(messageId, 'message id');
+    const group = this.groupMessageStatus(id, messageId);
+    if (group) return group;
+    const row = this.findMessage(id, messageId); this.expireStatus(row); return this.receipt(row);
+  }
   getReceipt(peerId, messageId) {
     identifier(peerId, 'peer id'); identifier(messageId, 'message id');
     const rows = this.db.prepare("SELECT * FROM messages WHERE direction='inbox' AND id=?").all(messageId).filter(row => address(row.sender).nodeId === peerId);
@@ -386,7 +494,8 @@ export class Store {
     return this.receipt(row);
   }
   attachment(id, messageId, attachmentId) {
-    const row = this.findMessage(id, messageId);
+    identifier(messageId, 'message id');
+    const row = this.groupOutboxRows(id, messageId)[0] ?? this.findMessage(id, messageId);
     identifier(attachmentId, 'attachment id');
     const item = this.db.prepare('SELECT descriptor FROM attachments WHERE message_key=? AND id=?').get(row.key, attachmentId);
     if (!item || row.retain <= this.now()) fail('NOT_FOUND', 'Attachment not found or retention ended', 404);
@@ -407,6 +516,22 @@ export class Store {
       this.db.prepare('UPDATE sessions SET last_notice=?,stop_used=? WHERE id=?').run(this.now(), event === 'Stop' ? 1 : session.stop_used, id);
       return { message_ids: rows.map(row => row.id), attachment_count: rows.reduce((sum, row) => sum + this.descriptors(row).length, 0) };
     });
+  }
+  pendingWakeIds(owner) {
+    const now = this.now();
+    const rows = this.db.prepare(`SELECT digest FROM messages WHERE owner=? AND direction='inbox'
+      AND status='persisted_remote' AND wake_notified=0 AND expires>? AND (lease IS NULL OR lease<=?)
+      ORDER BY rowid LIMIT 100`).all(owner, now, now);
+    return { wake_ids: rows.map(row => row.digest) };
+  }
+  markWakeIds(owner, ids) {
+    if (!Array.isArray(ids) || ids.length > 100 || ids.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id))) {
+      fail('INVALID_INPUT', 'Invalid Codex wake notice IDs');
+    }
+    if (!ids.length) return { marked: 0 };
+    const result = this.db.prepare(`UPDATE messages SET wake_notified=1 WHERE owner=? AND direction='inbox'
+      AND wake_notified=0 AND digest IN (${ids.map(() => '?').join(',')})`).run(owner, ...ids);
+    return { marked: result.changes };
   }
   dueOutbox(limit = 20) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail('INVALID_INPUT', 'Invalid outbox limit');

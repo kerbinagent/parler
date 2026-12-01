@@ -14,7 +14,7 @@ import test from 'node:test';
 import { initState } from '../src/config.mjs';
 import { startDaemon } from '../src/daemon.mjs';
 import { multipartBody, requestPeer } from '../src/transport.mjs';
-import { LIMITS, PROTOCOL, sha256 } from '../src/common.mjs';
+import { LIMITS, PROTOCOL, groupId, sha256 } from '../src/common.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -70,7 +70,7 @@ async function cli(node, args, { success = true } = {}) {
   const result = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(root, 'bin/parler.mjs'), '--state', node.stateDir,
       '--format', 'json', ...args], { cwd: node.workspace, env: { ...process.env, PARLER_SESSION: '',
-        CODEX_THREAD_ID: '', CLAUDE_SESSION_ID: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+        CODEX_THREAD_ID: '', CLAUDE_SESSION_ID: '', ANTIGRAVITY_CONVERSATION_ID: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '';
     const timeout = setTimeout(() => child.kill('SIGKILL'), 10_000);
     child.stdout.on('data', chunk => { stdout += chunk; });
@@ -110,6 +110,7 @@ async function stop(node) {
 }
 
 async function restart(node) {
+  if (node.daemon) await stop(node);
   node.daemon = await startDaemon({ stateDir: node.stateDir, workerIntervalMs: 20 });
   node.info = await ok(node, 'GET', '/local/info');
 }
@@ -417,6 +418,160 @@ test('same-host attachment delivery wakes a waiting receiver and reuses stored b
   const delivered = await local(node, 'GET', `/local/messages/${message.id}/attachments/${message.attachments[0].id}`, undefined, recipient.token);
   assert.equal(delivered.status, 200);
   assert.deepEqual(delivered.bytes, bytes);
+});
+
+test('group chat replicates attachments and correlates replies across separately acknowledged deliveries', { timeout: 25_000 }, async t => {
+  const [a, b] = await fixture(t);
+  const { aToB } = await pair(a, b);
+  const organizer = await register(a, 'codex', 'Group organizer');
+  const first = await register(b, 'agy', 'AGY group member');
+  const second = await register(b, 'claude-code', 'Claude group member');
+  const stranger = await register(b, 'codex', 'Unrelated session');
+  const advertised = await requestPeer(aToB, { path: '/v0/sessions', nodeId: a.info.node_id });
+  const agyOnWire = advertised.sessions.find(item => item.address === first.address);
+  assert.equal(agyOnWire.client_kind, 'other');
+  assert.equal(agyOnWire.client_adapter, 'agy');
+  const search = await cli(a, ['--session', organizer.address, 'sessions', '--client-kind', 'agy', '--refresh']);
+  assert.deepEqual(search.json.sessions.map(item => item.address), [first.address]);
+
+  const created = await cli(a, ['--session', organizer.address, 'group', 'create', '--title', 'Design discussion',
+    '--member', first.address, '--member', second.address]);
+  const group = created.json;
+  assert.deepEqual(group.members, [organizer.address, first.address, second.address].sort());
+  assert.deepEqual((await ok(b, 'GET', '/local/groups', undefined, first.token)).groups, []);
+  await stop(b);
+
+  const bytes = Buffer.from('# Group attachment\n');
+  const source = path.join(a.workspace, 'group.md');
+  await writeFile(source, bytes);
+  const sent = (await cli(a, ['--session', organizer.address, 'send', '--group', group.id, '--text', 'See the draft.', '--attach', source])).json;
+  assert.equal(sent.group.message_id, sent.id);
+  assert.equal(sent.conversation_id, group.id);
+  assert.equal(new Set(sent.deliveries.map(delivery => delivery.id)).size, 2);
+  assert.equal(a.daemon.store.hostBytes(), bytes.length);
+  assert.equal(a.daemon.store.sessionBytes(organizer.session_id), 2 * bytes.length);
+  await rm(source);
+
+  const status = () => ok(a, 'GET', `/local/messages/${sent.id}`, undefined, organizer.token);
+  await waitFor(async () => (await status()).deliveries.every(delivery => delivery.status === 'retry'), 'offline group deliveries to retry');
+  await restart(b);
+  const receive = async (node, session, logicalId) => waitFor(async () => {
+    const inbox = await ok(node, 'GET', '/local/messages', undefined, session.token);
+    return inbox.messages.find(message => message.group?.message_id === logicalId);
+  }, 'group inbox delivery');
+  const [firstCopy, secondCopy] = await Promise.all([receive(b, first, sent.id), receive(b, second, sent.id)]);
+  for (const [member, message] of [[first, firstCopy], [second, secondCopy]]) {
+    assert.equal(message.id, sent.deliveries.find(delivery => delivery.to === member.address).id);
+    assert.equal(message.to, member.address);
+    assert.equal(message.group.id, group.id);
+    const attached = await local(b, 'GET', `/local/messages/${message.id}/attachments/${message.attachments[0].id}`, undefined, member.token);
+    assert.equal(attached.status, 200);
+    assert.deepEqual(attached.bytes, bytes);
+  }
+  assert.equal(b.daemon.store.hostBytes(), bytes.length);
+  const exported = await cli(a, ['--session', organizer.address, 'attachments', 'export', '--message', sent.id,
+    '--attachment', sent.attachments[0].id, '--output', 'retained.md']);
+  assert.deepEqual(await readFile(exported.json.output), bytes);
+
+  await ok(b, 'POST', `/local/messages/${firstCopy.id}/ack`, { delivery_token: firstCopy.delivery_token }, first.token);
+  const partial = await waitFor(async () => {
+    const current = await status();
+    return current.deliveries.some(delivery => delivery.to === first.address && delivery.status === 'acknowledged') && current;
+  }, 'first acknowledgment reconciliation');
+  assert.equal(partial.status, 'mixed');
+  assert.equal(partial.deliveries.find(delivery => delivery.to === second.address).status, 'persisted_remote');
+  assert.deepEqual(await ok(b, 'GET', '/local/groups', undefined, stranger.token), { groups: [] });
+  assert.equal((await local(b, 'GET', `/local/groups/${group.id}`, undefined, stranger.token)).status, 404);
+  assert.equal((await local(b, 'POST', '/local/messages', { group_id: group.id, kind: 'message', body: { text: 'Unknown group' } }, stranger.token)).status, 404);
+
+  const discovered = await cli(b, ['--session', first.address, 'group', 'show', '--group', group.id]);
+  assert.deepEqual(discovered.json, group);
+  const reply = (await cli(b, ['--session', first.address, 'send', '--group', group.id, '--reply-to', firstCopy.id, '--text', 'Draft reviewed.'])).json;
+  const replies = await Promise.all([receive(a, organizer, reply.id), receive(b, second, reply.id)]);
+  for (const message of replies) {
+    assert.equal(message.group.reply_to, sent.id);
+    assert.equal(message.conversation_id, group.id);
+  }
+  await restart(b);
+  assert.deepEqual((await ok(b, 'GET', '/local/groups', undefined, first.token)).groups, [group]);
+});
+
+test('a group recipient without a pairing is rejected independently', async t => {
+  const [node] = await fixture(t, 1);
+  const sender = await register(node, 'codex', 'Sender');
+  const recipient = await register(node, 'claude-code', 'Reachable recipient');
+  const unpaired = `${randomUUID()}/${randomUUID()}`;
+  const group = await ok(node, 'POST', '/local/groups', { title: 'Partial delivery', members: [recipient.address, unpaired] }, sender.token);
+  const sent = await ok(node, 'POST', '/local/messages', { group_id: group.id, kind: 'message', body: { text: 'Hello' } }, sender.token);
+  const status = await waitFor(async () => {
+    const current = await ok(node, 'GET', `/local/messages/${sent.id}`, undefined, sender.token);
+    return current.deliveries.every(delivery => delivery.status !== 'queued') && current;
+  }, 'per-member delivery status');
+  assert.equal(status.deliveries.find(delivery => delivery.to === unpaired).error.code, 'PEER_NOT_PAIRED');
+  assert.equal(status.deliveries.find(delivery => delivery.to === recipient.address).status, 'persisted_remote');
+});
+
+test('a group send over queue capacity admits no recipient copy', async t => {
+  const [node] = await fixture(t, 1, { limits: { retainedMessages: 1 } });
+  const sender = await register(node, 'codex', 'Sender');
+  const first = await register(node, 'agy', 'First recipient');
+  const second = await register(node, 'claude-code', 'Second recipient');
+  const group = await ok(node, 'POST', '/local/groups', { title: 'Queue capacity', members: [first.address, second.address] }, sender.token);
+  const source = path.join(node.workspace, 'group.md');
+  await writeFile(source, '# Not queued');
+  const rejected = await cli(node, ['--session', sender.address, 'send', '--group', group.id, '--text', 'Hello', '--attach', source], { success: false });
+  assert.equal(JSON.parse(rejected.stderr).error.code, 'QUEUE_FULL');
+  const storage = node.daemon.store.stats();
+  assert.equal(storage.messages, 0);
+  assert.equal(storage.blob_bytes, 0);
+  assert.equal(storage.reserved_bytes, 0);
+});
+
+test('failed group uploads and invalid rosters create neither a group nor inbox mail', async t => {
+  const [a, b] = await fixture(t);
+  const { aToB } = await pair(a, b);
+  const sender = await register(a, 'codex', 'Sender');
+  const recipient = await register(b, 'codex', 'Recipient');
+  const roster = { title: 'Group delivery', nonce: randomUUID(), members: [sender.address, recipient.address].sort() };
+  const group = { ...roster, id: groupId(roster), message_id: randomUUID(), reply_to: null };
+  const message = envelope(sender.address, recipient.address, { conversation_id: group.id, group });
+  const send = (body, contentType) => requestPeer(aToB, {
+    method: 'POST', path: '/v0/messages', nodeId: a.info.node_id, body, contentType,
+  });
+  await assert.rejects(send({ ...message, group: { ...group, title: 'Changed roster' } }), { code: 'INVALID_INPUT' });
+  const source = path.join(a.workspace, 'corrupt-group.md');
+  await writeFile(source, 'abc');
+  const descriptor = { id: 'group-file', filename: 'group.md', media_type: 'text/markdown', size_bytes: 3, sha256: sha256('xyz') };
+  const multipart = multipartBody({ ...message, attachments: [descriptor] }, [{ ...descriptor, path: source }]);
+  await assert.rejects(send(multipart.body, multipart.contentType));
+  assert.deepEqual(await ok(b, 'GET', '/local/groups', undefined, recipient.token), { groups: [] });
+  assert.deepEqual(await ok(b, 'GET', '/local/messages', undefined, recipient.token), { messages: [] });
+});
+
+test('Codex wake notice markers are scoped, survive restart, and leave mail available to receive', async t => {
+  const [node] = await fixture(t, 1);
+  const sender = await register(node, 'agy', 'Sender');
+  const recipient = await register(node, 'codex', 'Wake target');
+  const other = await register(node, 'codex', 'Unrelated session');
+  const sent = await ok(node, 'POST', '/local/messages', { to: recipient.address, kind: 'message', body: { text: 'Wake example' } }, sender.token);
+  const getNotices = () => ok(node, 'GET', '/local/notices', undefined, recipient.token);
+  const ids = await waitFor(async () => {
+    const notice = await getNotices();
+    return notice.wake_ids.length && notice.wake_ids;
+  }, 'Codex wake notice');
+  assert.match(ids[0], /^[a-f0-9]{64}$/);
+  assert.deepEqual(await getNotices(), { wake_ids: ids });
+  assert.deepEqual(await ok(node, 'POST', '/local/notices/wake', { wake_ids: ids }, other.token), { marked: 0 });
+  assert.deepEqual(await ok(node, 'POST', '/local/notices/wake', { wake_ids: ids }, recipient.token), { marked: 1 });
+  await restart(node);
+  assert.deepEqual(await getNotices(), { wake_ids: [] });
+  assert.deepEqual(await ok(node, 'POST', '/local/notices/wake', { wake_ids: ids }, recipient.token), { marked: 0 });
+  const hook = await ok(node, 'POST', '/local/notices', { event: 'SessionStart' }, recipient.token);
+  assert.deepEqual(hook.message_ids, [sent.id]);
+  const received = await ok(node, 'GET', '/local/messages', undefined, recipient.token);
+  assert.equal(received.messages[0].id, sent.id);
+  await ok(node, 'POST', '/local/session/close', {}, recipient.token);
+  assert.equal((await local(node, 'GET', '/local/notices', undefined, recipient.token)).json.error.code, 'SESSION_CLOSED');
 });
 
 test('local mail works without the configured network interface and its listener recovers later', { timeout: 20_000 }, async t => {

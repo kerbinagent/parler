@@ -5,6 +5,9 @@ export const PROTOCOL = 'parler/0';
 export const VERSION = '0.1.0';
 export const MiB = 1024 * 1024;
 export const MAX_RECEIVE_WAIT_SECONDS = 3600;
+export const MAX_GROUP_MEMBERS = 16;
+export const MAX_SESSION_GROUPS = 256;
+export const INTEGRATED_CLIENTS = Object.freeze(['codex', 'claude-code', 'agy']);
 export const LIMITS = Object.freeze({
   fileBytes: 10 * MiB,
   messageBytes: 32 * MiB,
@@ -71,6 +74,24 @@ export function address(value) {
   parts.forEach(part => identifier(part, 'session address'));
   return { nodeId: parts[0], sessionId: parts[1] };
 }
+export function groupId({ nonce, title, members }) {
+  return sha256(canonicalJson({ nonce, title, members }));
+}
+export function groupRoster(group) {
+  if (!group || typeof group !== 'object' || Array.isArray(group)) fail('INVALID_INPUT', 'Invalid group roster');
+  const { id, nonce, title, members } = group;
+  identifier(nonce, 'group nonce');
+  cleanText(title, 'group title', 80);
+  if (!Array.isArray(members) || members.length < 2 || members.length > MAX_GROUP_MEMBERS) {
+    fail('INVALID_INPUT', `A group must have 2–${MAX_GROUP_MEMBERS} members`);
+  }
+  for (const [index, member] of members.entries()) {
+    address(member);
+    if (index > 0 && members[index - 1] >= member) fail('INVALID_INPUT', 'Group members must be sorted and unique');
+  }
+  if (id !== groupId({ nonce, title, members })) fail('INVALID_INPUT', 'Group ID does not match its roster');
+  return { id, nonce, title, members };
+}
 export function filename(value) {
   cleanText(value, 'filename', 255);
   if (value === '.' || value === '..' || /[/\\]/.test(value)) fail('INVALID_INPUT', 'Attachment filename must be a basename');
@@ -120,6 +141,14 @@ export function validateEnvelope(input, limits = LIMITS) {
   address(input.from); address(input.to);
   if (!['message', 'request', 'progress', 'result', 'error'].includes(input.kind)) fail('INVALID_INPUT', 'Invalid message kind');
   if (input.reply_to !== null && input.reply_to !== undefined) identifier(input.reply_to, 'reply_to');
+  if (input.group !== undefined) {
+    const group = groupRoster(input.group);
+    if (input.conversation_id !== group.id || input.reply_to != null || input.from === input.to || !group.members.includes(input.from) || !group.members.includes(input.to)) {
+      fail('INVALID_INPUT', 'Invalid group message routing');
+    }
+    identifier(input.group.message_id, 'group message ID');
+    if (input.group.reply_to != null) identifier(input.group.reply_to, 'group reply ID');
+  }
   const created = Date.parse(input.created_at), expires = Date.parse(input.expires_at);
   if (!Number.isFinite(created) || !Number.isFinite(expires) || expires <= created || expires - created > DEFAULTS.maxTtlSeconds * 1000) fail('INVALID_INPUT', 'Invalid message timestamps or TTL');
   if (!input.body || typeof input.body !== 'object' || Array.isArray(input.body) || typeof input.body.text !== 'string') fail('INVALID_INPUT', 'Message body must contain text');

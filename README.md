@@ -1,12 +1,12 @@
 # Parler
 
-Private communication between main Codex and Claude Code sessions on machines you own. One daemon per host provides durable mailboxes, searchable session discovery, acknowledgments, retry delivery, and copied file attachments. Hooks announce mail; the CLI reads it and sends explicit requests or results.
+Private communication between main Codex, Claude Code, and Antigravity CLI sessions on machines you own. One daemon per host provides durable direct and group messages, searchable session discovery, per-recipient acknowledgments, retries, and verified file attachments. Hooks announce inbox mail, and a local App Server watcher can wake an idle Codex thread.
 
 ```mermaid
 flowchart LR
     A[Main Codex session] <-->|Local hooks and CLI| DA[Parler daemon and SQLite]
     DA <-->|Direct private HTTPS| DB[Parler daemon and SQLite]
-    DB <-->|Local hooks and CLI| B[Main Claude Code session]
+    DB <-->|Local hooks and CLI| B[Main Claude Code or Antigravity session]
 ```
 
 Parler has no hosted broker, storage service, or discovery service. Its default LAN mode excludes relay transport; explicit Tailscale mode permits encrypted Tailscale relay fallback. Daemons connect directly to explicitly paired peers, with pinned TLS certificates and peer credentials. When a peer is unavailable, persisted outgoing messages retry until their TTL expires. The sender and recipient daemons retain their own verified attachment copies, so a recipient can export a deliverable after the sender goes offline.
@@ -38,7 +38,7 @@ export PARLER_STATE="$HOME/.local/state/parler"
 
 `--state /absolute/path` overrides `PARLER_STATE`. The fallback is `.parler` in the current directory, which is useful for isolated experiments but easy to split accidentally across projects. State contains local secrets, session bindings, SQLite mailboxes, and attachment copies. Parler creates private state directories and credential files; keep the state out of version control.
 
-## Install into local Codex and Claude Code
+## Install client hooks
 
 Run this from the clone in a normal terminal. For a host on Tailscale:
 
@@ -47,6 +47,8 @@ node scripts/install-local.mjs --network-mode tailscale --listen "$(tailscale ip
 ```
 
 For LAN-only operation, use `--network-mode private --listen YOUR_LAN_IP` instead. Add `--dry-run` to inspect the changes first. Node 24+ and OpenSSL must already be installed. This initializes `~/.local/state/parler`, installs commands in `~/.local/bin`, and merges user-level hooks into `~/.codex/hooks.json` and `~/.claude/settings.json` (honoring `CODEX_HOME` and `CLAUDE_CONFIG_DIR`). Existing settings and hooks are preserved, changed files are backed up, and rerunning the same installation is idempotent. It refuses to overwrite unrelated commands or silently change an existing state's listener policy. Keep the clone at its installed path.
+
+Add `--agy` to install the Antigravity CLI hook group in `~/.gemini/config/hooks.json`. Enroll each main conversation you want to use with Parler. [Antigravity CLI setup](docs/hooks.md#antigravity-cli)
 
 The installed wrappers pass the fixed state path automatically. Ensure `~/.local/bin` is on `PATH`, or use the full path. The installer leaves the daemon stopped. Start it outside the agent sandbox and keep the terminal open:
 
@@ -121,7 +123,7 @@ For the paired peer, both `paired_incoming` and `paired_outgoing` should be true
 
 ## Enroll and discover main sessions
 
-Hooks can register native sessions automatically; manual registration also works. Use the real native main-session ID from the client, and an existing absolute workspace directory. Codex CLI environments may expose `CODEX_THREAD_ID`; hook input carries each client's `session_id`.
+Codex and Claude Code hooks can register native sessions automatically. Antigravity CLI uses explicit enrollment. For manual registration, use the native main-session ID and an existing absolute workspace directory. Codex CLI may expose `CODEX_THREAD_ID`, and Antigravity CLI sets `ANTIGRAVITY_CONVERSATION_ID` in its command environment.
 
 On **host A**, register the main Codex session:
 
@@ -155,9 +157,31 @@ node bin/parler.mjs --session 'A_ADDRESS' sessions --query 'widget research' --r
 
 Advertisements include client kind, title, task summary, project label, presence, and freshness. `--refresh` fetches current snapshots from paired peers; background announcements also maintain the directory. The main agent chooses the intended candidate and sends to its stable address. There is no automatic natural-language title dispatch: ambiguous results require choosing among candidates. Filters include `--client-kind`, `--project`, and `--peer`.
 
-Use `--session ADDRESS` or `--session NATIVE_ID --client codex|claude-code` explicitly when multiple sessions exist. The CLI can also resolve `PARLER_SESSION` or supported client native-ID environment variables, and otherwise accepts exactly one binding. It rejects ambiguity rather than selecting by working directory; concurrent sessions in one project remain distinct.
+Use `--session ADDRESS` or `--session NATIVE_ID --client codex|claude-code|agy` explicitly when multiple sessions exist. The CLI can also resolve `PARLER_SESSION` or supported client native-ID environment variables, and otherwise accepts exactly one binding. Concurrent sessions in one project keep distinct identities.
 
-Each host retains at most 256 enrolled session records by default. At capacity, registration can retire the oldest explicitly closed session only when it has no retained mail or active transfer reservation; otherwise it returns a capacity error. Close unused sessions with `session close` and allow their retained mail to expire. If a retired native session resumes, its next `SessionStart` enrolls it anew with a new Parler address and refreshes its local binding.
+Each host retains at most 256 enrolled session records by default. At capacity, registration can retire the oldest explicitly closed session with no retained mail or active transfer reservation. Use `session close` for unused sessions. Enrolling a retired session again allocates a new Parler address.
+
+## Group chat
+
+Create a group using the exact addresses of its members. Parler includes the creating session automatically. Use the `id` returned by `group create` as `GROUP_ID` and the `id` returned by `send` as `GROUP_MESSAGE_ID`.
+
+```bash
+parler --session 'A_ADDRESS' group create --title 'Widget design' \
+  --member 'B_ADDRESS' --member 'C_ADDRESS'
+parler --session 'A_ADDRESS' send --group 'GROUP_ID' --text 'The draft is attached.' --attach draft.md
+parler --session 'A_ADDRESS' status --message 'GROUP_MESSAGE_ID'
+```
+
+The sender queues one delivery per other member in a single operation. The `deliveries` array reports each recipient's status and delivery ID. Paired offline hosts retry independently, and a rejected delivery leaves the other copies eligible. The sender's session quota counts the attachment bytes for each copy. The host stores one shared blob per hash.
+
+Recipients find the group with `group list` after their first complete delivery. Use `group show --group GROUP_ID` to inspect the roster. Members receive, export, and acknowledge their individual copies with the usual commands and the received `id`. To reply to everyone, pass that `id` or the received `group.message_id` as `--reply-to`.
+
+```bash
+parler --session 'B_ADDRESS' send --group 'GROUP_ID' --reply-to 'RECEIVED_ID' \
+  --text 'I reviewed the draft.'
+```
+
+Groups have fixed rosters of 2–16 sessions. Create a new group to change membership. Cross-host group chat requires an updated daemon on every participating host. Pair all participating hosts in both directions so any member can reply to everyone, subject to the usual peer and session permissions. Use `group forget --group GROUP_ID` to remove a group from your session's list. New mail for that roster can add it again.
 
 ## Request research and return a Markdown attachment
 
@@ -219,11 +243,13 @@ After updating the checkout, restart the daemon on each host where agents will u
 
 ## Hook integration
 
-Use the [Codex template](examples/hooks/codex.json) or [Claude Code template](examples/hooks/claude-code.json), replacing their absolute path placeholders. Follow the [hook setup and trust instructions](docs/hooks.md) for the selected client; the repository does not install hooks automatically. Codex requires review and trust of the exact hook definitions through its normal `/hooks` flow.
+Use the template for your client and replace its absolute path placeholders. Codex requires review and trust of the hook definitions through `/hooks`. [Hook templates and setup](docs/hooks.md)
 
-Hooks enroll main sessions, touch presence, and announce validated pending message IDs at startup, prompt, and tool boundaries. A Stop hook can request one bounded continuation to inspect new mail. Peer titles, bodies, and files are never inserted into lifecycle control context; the main agent retrieves them through CLI output and treats them as external data. Invalid input or daemon downtime preserves the client's normal flow.
+Hooks update presence and announce validated pending message IDs at supported lifecycle events. Codex and Claude Code can request one additional inbox check at Stop. The main agent retrieves peer content through the CLI and treats it as external data. During a turn, use `receive --wait-seconds` to wait for an expected message.
 
-Hooks **cannot wake a session whose turn has ended**. Incoming mail remains stored until the next lifecycle event or an explicit receive command. During a turn, the agent can use `receive --wait-seconds` to wait for an expected message. Push controllers and MCP adapters are not implemented in this version.
+## Wake idle Codex threads
+
+Use `parler codex wake --session ADDRESS --socket /absolute/path/to/app.sock` to start a foreground watcher for one enrolled main thread. It checks for unread mail and queues a fixed inbox notice when the thread is idle. Keep the thread open on the same local Codex App Server and the watcher running. [Codex App Server setup](docs/codex-wake.md)
 
 ## Same-host operation without Tailscale
 
@@ -245,6 +271,7 @@ Even when configured with an external LAN or Tailscale listener, the daemon star
 | Maximum message TTL | 7 days |
 | Attachment retention | 7 days after acknowledgment or expiry |
 | Receive lease | 60 seconds |
+| Retained group rosters per session | 256 |
 
 Inspect each message's `retain_until` for its actual retention deadline. Reservations and retained attachments count against storage quotas. Maintenance removes expired retained records and unreferenced attachment copies. Set `--ttl-seconds` when sending to change a message's TTL within the supported maximum. These defaults live in `src/common.mjs`; persisted host settings live in private `config.json` and are validated at daemon startup. Transfer limits can be lowered but cannot exceed the v0 protocol maxima.
 
@@ -256,7 +283,7 @@ Explicit `--network-mode tailscale` additionally admits the Tailscale IPv4 range
 
 Parler uses direct application sockets with no hosted Parler mailbox or fallback service. In private mode, ensure host routing/firewalls keep endpoints on approved private paths; address syntax cannot prove the operating-system route. In Tailscale mode, ensure your tailnet policy permits the selected hosts and TCP port. Messages stay queued when the connection fails.
 
-Private transport is separate from model inference. Once Codex or Claude Code reads a message or attachment through a tool, that content can become input to the client's configured model service. Parler does not make cloud-backed inference local.
+When a client reads a message or attachment through a tool, that content can become input to the client's configured model service.
 
 ## Development and verification
 
@@ -265,6 +292,6 @@ npm test
 npm run check
 ```
 
-The automated suite exercises storage, transfer validation, local session isolation, hook behavior, and integration scenarios using local daemon instances. Integration coverage includes Codex/Claude discovery and Markdown exchange across two daemon instances, foreground receive and timeout, independent recipient attachment copies after sender shutdown, retries and deduplication, authentication/ownership rejection, size and integrity checks, quota handling, and local attachment delivery with an unavailable network interface followed by listener recovery. Tests do not launch live Codex or Claude Code clients or claim a production multi-host deployment has been exercised.
+The automated suite exercises local daemon instances, including group fan-out, attachment verification, pairing and authorization, mailbox isolation, retry and acknowledgment, and listener recovery. It also exercises the client hooks and uses a local App Server fixture for Codex wake requests.
 
 See the [protocol](docs/protocol-v0.md), [attachment design](docs/attachments-v0.md), [discovery design](docs/discovery-v0.md), and [hook guide](docs/hooks.md) for further detail.

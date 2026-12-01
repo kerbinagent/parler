@@ -6,7 +6,7 @@ The v0 implementation is included in this repository. Use the [README](../README
 
 The user can say “talk to the session working on database migration.” The calling agent queries its local daemon for that phrase. The daemon searches enrolled local and remote sessions by title, task description, project label, alias, and tags, and returns addresses and matching metadata. The agent sends to a resolved stable address, not a title interpreted as a routing identity.
 
-This directory includes Codex and Claude Code sessions across explicitly paired user-owned hosts. Multiple sessions may share a host, project, client kind, or title. Titles are descriptions, not unique identifiers or permissions.
+This directory includes Codex, Claude Code, and Antigravity CLI sessions across explicitly paired user-owned hosts. Multiple sessions may share a host, project, client kind, or title. Route messages using the stable address.
 
 ## Session advertisement
 
@@ -18,7 +18,7 @@ Each record includes:
 | `alias` | Optional human-readable local alias. |
 | `title` | Short description such as “Database migration research”. |
 | `task_summary` | Brief current assignment, such as “Compare migration approaches and return a Markdown report”. |
-| `client_kind` | `codex`, `claude-code`, or `other`. |
+| `client_kind` | `codex`, `claude-code`, `agy`, or `other` in CLI results. |
 | `project_label`, `tags` | Optional searchable context chosen for sharing. |
 | `presence`, `activity` | Session liveness and last observed state, kept separate. |
 | `last_seen_at`, `updated_at` | Activity and metadata freshness timestamps. |
@@ -28,9 +28,11 @@ Presence is `online`, `stale`, or `closed`; activity is `working`, `idle`, or `u
 
 Metadata caps: title 80 characters, task summary 240, project label 128, and up to 8 tags of 32 characters each. Validate text and reject control characters; cap the encoded record at 4 KiB. Metadata is shared descriptive data and must not contain credentials, full prompts, transcripts, source files, or private absolute workspace paths.
 
+Wire snapshots advertise Antigravity as `client_kind: "other"` with `client_adapter: "agy"`. Updated daemons show `agy` in discovery, and earlier v0 peers can continue using the same snapshots.
+
 ## Registration and title updates
 
-`SessionStart` registers the native conversation under its client-specific binding and publishes a default title based on an explicitly configured project label plus client kind. Supported adapters may import a native title, but discovery must work without that feature. Native title extraction from unstable transcript files is not a requirement.
+Codex and Claude Code `SessionStart` hooks register the native conversation under its client-specific binding. Antigravity CLI uses explicit registration. The default title uses the configured project label and client kind.
 
 Hook guidance tells the agent to set a concise Parler title and task summary when it starts work or changes assignments. Updates are explicit through the CLI, so it can summarize the task instead of broadcasting the user's whole prompt. They persist across resume and trigger advertisements. This metadata describes the intended assignment and can become stale; it is not inferred continuously from all assistant text.
 

@@ -3,7 +3,7 @@ import { promises as fs, constants } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { AppError, LIMITS } from './common.mjs';
+import { AppError, INTEGRATED_CLIENTS, LIMITS } from './common.mjs';
 
 export async function adminToken(stateDir) {
   const token = (await fs.readFile(path.join(stateDir, 'admin.token'), 'utf8')).trim();
@@ -17,7 +17,7 @@ function bindingName(session) {
 
 export async function saveBinding(stateDir, session) {
   if (!session || typeof session.token !== 'string' || !session.token || typeof session.address !== 'string' ||
-      typeof session.native_id !== 'string' || !['codex', 'claude-code'].includes(session.client_kind) || typeof session.workspace !== 'string') {
+      typeof session.native_id !== 'string' || !INTEGRATED_CLIENTS.includes(session.client_kind) || typeof session.workspace !== 'string') {
     throw new AppError('INVALID_BINDING', 'Daemon returned an invalid session binding');
   }
   const directory = path.join(stateDir, 'bindings');
@@ -34,9 +34,15 @@ export async function saveBinding(stateDir, session) {
 }
 
 export async function resolveBinding(stateDir, { session, client, cwd } = {}) {
-  if (client && !['codex', 'claude-code'].includes(client)) throw new AppError('INVALID_INPUT', 'Client must be codex or claude-code');
+  if (client && !INTEGRATED_CLIENTS.includes(client)) throw new AppError('INVALID_INPUT', 'Client must be codex, claude-code, or agy');
   const explicit = session || process.env.PARLER_SESSION;
-  const native = explicit || (client === 'claude-code' ? process.env.CLAUDE_SESSION_ID : client === 'codex' ? process.env.CODEX_THREAD_ID : process.env.CODEX_THREAD_ID || process.env.CLAUDE_SESSION_ID);
+  const nativeIds = { codex: process.env.CODEX_THREAD_ID, 'claude-code': process.env.CLAUDE_SESSION_ID, agy: process.env.ANTIGRAVITY_CONVERSATION_ID };
+  const inferredAgy = !explicit && !client && !!nativeIds.agy;
+  if (inferredAgy && (nativeIds.codex || nativeIds['claude-code'])) {
+    throw new AppError('AMBIGUOUS_SESSION', 'Multiple native session environments; pass --client or --session ADDRESS');
+  }
+  const bindingClient = client || (inferredAgy ? 'agy' : undefined);
+  const native = explicit || (bindingClient ? nativeIds[bindingClient] : nativeIds.codex || nativeIds['claude-code']);
   const directory = path.join(stateDir, 'bindings');
   let names;
   try { names = await fs.readdir(directory); }
@@ -49,7 +55,7 @@ export async function resolveBinding(stateDir, { session, client, cwd } = {}) {
       if (!stat.isFile() || stat.size > 64 * 1024 || (stat.mode & 0o077)) throw new AppError('INVALID_BINDING', 'Session binding must be a private regular file');
       const value = JSON.parse(await file.readFile('utf8'));
       if (typeof value.token !== 'string' || !value.token || typeof value.address !== 'string' || typeof value.workspace !== 'string') throw new AppError('INVALID_BINDING', 'Invalid stored session binding');
-      if (client && value.client_kind !== client) continue;
+      if (bindingClient && value.client_kind !== bindingClient) continue;
       if (native && value.address !== native && value.native_id !== native && value.session_id !== native) continue;
       bindings.push(value);
     } finally { await file.close(); }

@@ -2,8 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import { spawnSync } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { hookMain, hookOptions, readHookInput, runHook } from '../src/hooks.mjs';
+import { saveBinding } from '../src/local-client.mjs';
 
 const options = { client: 'codex', stateDir: '/tmp/parler-hook-tests' };
 const input = (event, extra = {}) => ({ hook_event_name: event, session_id: 'native-one', cwd: '/tmp/project', ...extra });
@@ -19,6 +22,7 @@ function mockApi({ notice = { message_ids: [], attachment_count: 0 }, fail = fal
       if (fail) throw new Error('offline');
       if (args.path === '/local/sessions/register') return session;
       if (args.path === '/local/notices') return notice;
+      if (args.path === '/local/session/touch') return { presence: session.presence ?? 'online' };
       return {};
     },
   };
@@ -92,6 +96,68 @@ test('invalid notice data never enters model context', async () => {
   }
 });
 
+test('Antigravity polls the explicitly enrolled conversation with native JSON context', async () => {
+  const optionsAgy = { ...options, client: 'agy', event: 'PreInvocation' };
+  const api = mockApi({ notice: { message_ids: ['message-one'], attachment_count: 1, body: 'peer message body' } });
+  api.session.client_kind = 'agy';
+  const inputAgy = { conversationId: 'native-one', workspacePaths: ['/tmp/project', '/tmp/another'], invocationNum: 0, lastUserInput: 'private user prompt' };
+  const output = await runHook(inputAgy, optionsAgy, api);
+  const context = output.injectSteps[0].systemMessage.systemMessage;
+  assert.match(context, /message-one; 1 attachments/);
+  assert.match(context, /--client agy --session 'native-one' receive/);
+  assert.doesNotMatch(context, /peer message body|private user prompt|secret-token/);
+  assert.deepEqual(api.calls.map(call => [call.path, call.body?.event]), [[undefined, undefined], ['/local/session/touch', 'UserPromptSubmit'], ['/local/notices', 'UserPromptSubmit']]);
+  assert.deepEqual(api.calls[0].resolve[1], { session: 'native-one', client: 'agy' });
+
+  api.calls.length = 0;
+  await runHook({ ...inputAgy, invocationNum: 2 }, optionsAgy, api);
+  assert.deepEqual(api.calls.filter(call => call.path).map(call => call.body.event), ['PostToolUse', 'PostToolUse']);
+
+  api.calls.length = 0;
+  const start = await runHook(inputAgy, { ...optionsAgy, event: 'SessionStart' }, api);
+  assert.match(start.injectSteps[0].systemMessage.systemMessage, /Your address is host-one\/session-one/);
+  assert.deepEqual(api.calls.filter(call => call.path).map(call => call.path), ['/local/session/touch']);
+
+  for (const value of [
+    { ...inputAgy, isSubagent: true }, { ...inputAgy, parentConversationId: 'parent' },
+    { ...inputAgy, conversationId: 'unenrolled-child' }, { ...inputAgy, invocationNum: -1 },
+  ]) {
+    api.calls.length = 0;
+    assert.equal(await runHook(value, optionsAgy, api), null);
+    assert.ok(api.calls.every(call => call.resolve));
+  }
+  const stopOptions = { ...optionsAgy, event: 'Stop' };
+  api.calls.length = 0;
+  assert.equal(await runHook({ ...inputAgy, fullyIdle: false }, stopOptions, api), null);
+  assert.deepEqual(api.calls, []);
+  assert.equal(await runHook({ ...inputAgy, fullyIdle: true }, stopOptions, api), null);
+  assert.deepEqual(api.calls.filter(call => call.path).map(call => [call.path, call.body.event]), [['/local/session/touch', 'Stop']]);
+
+  api.calls.length = 0;
+  api.session.presence = 'closed';
+  assert.equal(await runHook(inputAgy, optionsAgy, api), null);
+  assert.ok(!api.calls.some(call => call.path === '/local/notices'));
+});
+
+test('Antigravity shell identity selects a binding by client and native conversation ID', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'parler-agy-binding-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const session = mockApi().session;
+  await saveBinding(stateDir, session);
+  await saveBinding(stateDir, { ...session, client_kind: 'agy', address: 'host-one/agy-one', session_id: 'agy-one' });
+  const fromShell = (env, bindingOptions = {}) => spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { resolveBinding } from './src/local-client.mjs';
+    try { console.log((await resolveBinding(process.argv[1], JSON.parse(process.argv[2]))).address); }
+    catch (error) { console.log(error.code); }
+  `, stateDir, JSON.stringify(bindingOptions)], { encoding: 'utf8', timeout: 3000, env: {
+    ...process.env, CODEX_THREAD_ID: '', CLAUDE_SESSION_ID: '', PARLER_SESSION: '', ANTIGRAVITY_CONVERSATION_ID: 'native-one', ...env,
+  } }).stdout.trim();
+  assert.equal(fromShell({}), 'host-one/agy-one');
+  assert.equal(fromShell({ ANTIGRAVITY_CONVERSATION_ID: 'unenrolled-child' }), 'SESSION_NOT_FOUND');
+  assert.equal(fromShell({ CODEX_THREAD_ID: 'native-one' }), 'AMBIGUOUS_SESSION');
+  assert.equal(fromShell({ CODEX_THREAD_ID: 'native-one' }, { client: 'agy' }), 'host-one/agy-one');
+});
+
 test('bounded JSON reader rejects overflow, nonobjects, bad JSON and stalled stdin', async () => {
   assert.deepEqual(await readHookInput(Readable.from(['{"session_id":"', 'native-one"}'])), { session_id: 'native-one' });
   for (const value of ['[]', 'null', '{oops', '"text"']) {
@@ -113,7 +179,13 @@ test('hook wrapper has a deadline and invalid CLI/input prints nothing', async (
   assert.equal(result.stderr, '');
   assert.throws(() => hookOptions(['--client', 'other']));
   assert.throws(() => hookOptions(['--client', 'codex', '--unknown', 'x']));
+  assert.throws(() => hookOptions(['--client', 'agy']));
+  assert.throws(() => hookOptions(['--client', 'agy', '--event', 'PostToolUse']));
   assert.equal(hookOptions(['--client', 'codex'], { PARLER_STATE: '/tmp/example' }).stateDir, '/tmp/example');
+  const agy = spawnSync(process.execPath, ['bin/parler-hook.mjs', '--client', 'agy', '--event', 'PreInvocation'], { input: '{bad', encoding: 'utf8', timeout: 3000 });
+  assert.equal(agy.status, 0);
+  assert.deepEqual(JSON.parse(agy.stdout), {});
+  assert.equal(agy.stderr, '');
 });
 
 test('example configurations include only supported main-session events with short timeouts', async () => {
@@ -125,5 +197,11 @@ test('example configurations include only supported main-session events with sho
       assert.match(handler.command, new RegExp(`--client ${client}`));
       assert.match(handler.command, /\/ABSOLUTE\/PATH/);
     }
+  }
+  const config = JSON.parse(await readFile(new URL('../examples/hooks/agy.json', import.meta.url), 'utf8'));
+  assert.deepEqual(Object.keys(config.parler), ['SessionStart', 'PreInvocation', 'Stop']);
+  for (const [event, [handler]] of Object.entries(config.parler)) {
+    assert.equal(handler.timeout, 3);
+    assert.match(handler.command, new RegExp(`--client agy .* --event ${event}$`));
   }
 });

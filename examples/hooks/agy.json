@@ -1,0 +1,25 @@
+{
+  "parler": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"/ABSOLUTE/PATH/TO/node\" \"/ABSOLUTE/PATH/TO/parler/bin/parler-hook.mjs\" --client agy --state \"/ABSOLUTE/PATH/TO/private-parler-state\" --event SessionStart",
+        "timeout": 3
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"/ABSOLUTE/PATH/TO/node\" \"/ABSOLUTE/PATH/TO/parler/bin/parler-hook.mjs\" --client agy --state \"/ABSOLUTE/PATH/TO/private-parler-state\" --event PreInvocation",
+        "timeout": 3
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"/ABSOLUTE/PATH/TO/node\" \"/ABSOLUTE/PATH/TO/parler/bin/parler-hook.mjs\" --client agy --state \"/ABSOLUTE/PATH/TO/private-parler-state\" --event Stop",
+        "timeout": 3
+      }
+    ]
+  }
+}

@@ -1,27 +1,29 @@
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { address, cleanText, identifier, LIMITS, MAX_RECEIVE_WAIT_SECONDS } from './common.mjs';
+import { address, cleanText, identifier, INTEGRATED_CLIENTS, LIMITS, MAX_RECEIVE_WAIT_SECONDS } from './common.mjs';
 
 export const HOOK_INPUT_BYTES = 64 * 1024;
 export const HOOK_TIMEOUT_MS = 2200;
 const EVENTS = new Set(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd']);
-const CLIENTS = new Set(['codex', 'claude-code']);
+export const AGY_HOOK_EVENTS = Object.freeze(['SessionStart', 'PreInvocation', 'Stop']);
 const START_SOURCES = new Set(['startup', 'resume', 'clear', 'compact', 'fork']);
 const CLI_PATH = fileURLToPath(new URL('../bin/parler.mjs', import.meta.url));
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 
 export function hookOptions(args, env = process.env) {
-  let client, stateDir = env.PARLER_STATE || '.parler';
+  let client, event, stateDir = env.PARLER_STATE || '.parler';
   for (let index = 0; index < args.length; index++) {
     const option = args[index];
-    if (!['--client', '--state'].includes(option) || typeof args[index + 1] !== 'string' || args[index + 1].startsWith('--')) throw new Error('Invalid hook arguments');
+    if (!['--client', '--state', '--event'].includes(option) || typeof args[index + 1] !== 'string' || args[index + 1].startsWith('--')) throw new Error('Invalid hook arguments');
     const value = args[++index];
     if (option === '--client') client = value;
+    else if (option === '--event') event = value;
     else stateDir = value;
   }
-  if (!CLIENTS.has(client)) throw new Error('A supported hook client is required');
+  if (!INTEGRATED_CLIENTS.includes(client)) throw new Error('A supported hook client is required');
+  if (client === 'agy' ? !AGY_HOOK_EVENTS.includes(event) : event !== undefined) throw new Error('Invalid configured hook event');
   cleanText(stateDir, 'state directory', 4096);
-  return { client, stateDir: resolve(stateDir) };
+  return { client, stateDir: resolve(stateDir), ...(event === undefined ? {} : { event }) };
 }
 
 /** Bounded stdin read; invalid or stalled input is handled by the fail-open wrapper. */
@@ -72,51 +74,63 @@ function commandPrefix(stateDir, client, nativeId) {
 }
 
 function contextOutput(client, event, text) {
-  // Keep serializers explicit so a runtime can change independently of the other.
-  if (client === 'codex') return { hookSpecificOutput: { hookEventName: event, additionalContext: text } };
+  if (client === 'agy') return { injectSteps: [{ systemMessage: { systemMessage: text } }] };
   return { hookSpecificOutput: { hookEventName: event, additionalContext: text } };
+}
+
+function agyLifecycleEvent(input, event) {
+  if (!AGY_HOOK_EVENTS.includes(event) || input.parentConversationId !== undefined || input.parentSessionId !== undefined ||
+      input.agentId !== undefined || input.agentTranscriptPath !== undefined || input.isSubagent === true ||
+      (input.coordinatorRole !== undefined && input.coordinatorRole !== 'main')) return null;
+  if (event === 'Stop' && input.fullyIdle !== true) return null;
+  if (event === 'PreInvocation') {
+    if (!Number.isSafeInteger(input.invocationNum) || input.invocationNum < 0) return null;
+    return input.invocationNum === 0 ? 'UserPromptSubmit' : 'PostToolUse';
+  }
+  return event;
 }
 
 /** Return client JSON, or null to preserve normal work. Dependencies permit isolated testing. */
 export async function runHook(input, options, dependencies) {
   try {
     const { client } = options;
-    if (!CLIENTS.has(client) || !input || typeof input !== 'object' || Array.isArray(input)) return null;
-    const event = input.hook_event_name;
+    if (!INTEGRATED_CLIENTS.includes(client) || !input || typeof input !== 'object' || Array.isArray(input)) return null;
+    const agy = client === 'agy';
+    const event = agy ? agyLifecycleEvent(input, options.event) : input.hook_event_name;
     if (!EVENTS.has(event) || input.agent_id !== undefined || input.agent_transcript_path !== undefined || input.parent_session_id !== undefined || input.is_subagent === true) return null;
     if ((input.coordinator_role !== undefined && input.coordinator_role !== 'main') || (input.role !== undefined && input.role !== 'main')) return null;
     if (event === 'SessionStart' && input.source !== undefined && !START_SOURCES.has(input.source)) return null;
-    const nativeId = identifier(input.session_id, 'native session id');
-    const cwd = cleanText(input.cwd, 'workspace', 4096);
-    if (!isAbsolute(cwd)) return null;
+    const nativeId = identifier(agy ? input.conversationId : input.session_id, 'native session id');
+    const cwd = agy ? undefined : cleanText(input.cwd, 'workspace', 4096);
+    if (!agy && !isAbsolute(cwd)) return null;
     const stateDir = resolve(cleanText(options.stateDir, 'state directory', 4096));
     if (input.stop_hook_active !== undefined && typeof input.stop_hook_active !== 'boolean') return null;
     const api = dependencies ?? await import('./local-client.mjs');
     const request = params => api.localRequest(stateDir, { ...params, timeoutMs: 600 });
-    let session;
-    if (event === 'SessionStart') {
-      session = await request({ method: 'POST', path: '/local/sessions/register', token: await api.adminToken(stateDir), body: {
+    // agy gives subagents their own conversation IDs but does not identify their role in every hook payload.
+    // Only explicitly enrolled agy conversations can use the mailbox hooks.
+    const register = event === 'SessionStart' && !agy;
+    const session = register
+      ? await request({ method: 'POST', path: '/local/sessions/register', token: await api.adminToken(stateDir), body: {
         client_kind: client, native_id: nativeId, workspace: cwd, coordinator_role: 'main',
         capabilities: ['hook_poll', 'poll', 'attachments_v0'],
-      } });
-      identifier(session.session_id, 'session id');
-      address(session.address);
-      if (session.client_kind !== client || session.native_id !== nativeId || typeof session.token !== 'string' || !session.token) return null;
-      await api.saveBinding(stateDir, session);
-    } else {
-      session = await api.resolveBinding(stateDir, { session: nativeId, client, cwd });
-    }
+      } })
+      : await api.resolveBinding(stateDir, { session: nativeId, client, ...(agy ? {} : { cwd }) });
     identifier(session.session_id, 'session id');
     address(session.address);
     if (session.client_kind !== client || session.native_id !== nativeId || typeof session.token !== 'string' || !session.token) return null;
+    if (register) await api.saveBinding(stateDir, session);
     if (event === 'SessionEnd') {
       await request({ method: 'POST', path: '/local/session/close', token: session.token, body: {} });
       return null;
     }
-    await request({ method: 'POST', path: '/local/session/touch', token: session.token, body: { event } });
+    const touched = await request({ method: 'POST', path: '/local/session/touch', token: session.token, body: { event } });
+    if (agy && touched?.presence === 'closed') return null;
     // An active Stop chain must not consume notices: the next ordinary event can announce them.
-    if (event === 'Stop' && input.stop_hook_active === true) return null;
-    const notice = validateNotice(await request({ method: 'POST', path: '/local/notices', token: session.token, body: { event, stop_hook_active: input.stop_hook_active === true } }));
+    if (event === 'Stop' && (agy || input.stop_hook_active === true)) return null;
+    // agy's first PreInvocation checks pending mail after SessionStart provides setup guidance.
+    const notice = agy && event === 'SessionStart' ? { ids: [], attachments: 0 }
+      : validateNotice(await request({ method: 'POST', path: '/local/notices', token: session.token, body: { event, stop_hook_active: input.stop_hook_active === true } }));
     const prefix = commandPrefix(stateDir, client, nativeId);
     if (event === 'Stop') {
       if (!notice.ids.length) return null;
@@ -139,15 +153,16 @@ export async function runHook(input, options, dependencies) {
 }
 
 export async function hookMain({ args = process.argv.slice(2), env = process.env, stdin = process.stdin, stdout = process.stdout, dependencies, timeoutMs = HOOK_TIMEOUT_MS } = {}) {
-  let timer;
+  let timer, client, output;
   try {
     const options = hookOptions(args, env);
+    client = options.client;
     const input = await readHookInput(stdin);
-    const output = await Promise.race([
+    output = await Promise.race([
       runHook(input, options, dependencies),
       new Promise(resolveTimeout => { timer = setTimeout(() => resolveTimeout(null), timeoutMs); }),
     ]);
-    if (output) stdout.write(`${JSON.stringify(output)}\n`);
   } catch { /* Optional messaging must never block the user's normal lifecycle. */ }
   finally { clearTimeout(timer); }
+  if (output || client === 'agy') stdout.write(`${JSON.stringify(output ?? {})}\n`);
 }

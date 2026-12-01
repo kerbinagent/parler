@@ -1,11 +1,16 @@
 import { promises as fs, constants } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { AppError, LIMITS, MAX_RECEIVE_WAIT_SECONDS, attachmentManifest, filename, identifier } from './common.mjs';
+import { AppError, INTEGRATED_CLIENTS, LIMITS, MAX_RECEIVE_WAIT_SECONDS, attachmentManifest, filename, identifier } from './common.mjs';
 import { localRequest, saveBinding, resolveBinding, adminToken } from './local-client.mjs';
 
-const valueOptions = new Set(['state', 'session', 'client', 'format', 'label', 'listen', 'port', 'network-mode', 'worker-interval-ms', 'for', 'output', 'native-id', 'workspace', 'title', 'project-label', 'task-summary', 'tag', 'query', 'client-kind', 'project', 'peer', 'to', 'kind', 'text', 'reply-to', 'conversation-id', 'ttl-seconds', 'attach', 'json', 'limit', 'wait-seconds', 'message', 'delivery-token', 'attachment']);
-const repeatOptions = new Set(['attach', 'tag']);
+const valueOptions = new Set([
+  'state', 'session', 'client', 'format', 'label', 'listen', 'port', 'network-mode', 'worker-interval-ms',
+  'for', 'output', 'native-id', 'workspace', 'title', 'project-label', 'task-summary', 'tag', 'query',
+  'client-kind', 'project', 'peer', 'to', 'kind', 'text', 'reply-to', 'conversation-id', 'ttl-seconds',
+  'attach', 'json', 'limit', 'wait-seconds', 'message', 'delivery-token', 'attachment', 'group', 'member', 'socket',
+]);
+const repeatOptions = new Set(['attach', 'tag', 'member']);
 const HELP = `Parler: private session messages and attachments
 Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
 
@@ -14,12 +19,14 @@ Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
   info
   peer export --for NODE_ID --output FILE
   peer import FILE | peer list
-  session register --client codex|claude-code --native-id ID
+  session register --client ${INTEGRATED_CLIENTS.join('|')} --native-id ID
                    [--workspace DIR --title TITLE --project-label LABEL]
   session update [--title TITLE --task-summary TEXT --project-label LABEL --tag TAG]
   session show | session close
   sessions [--query TEXT --client-kind KIND --project LABEL --peer ID --refresh]
-  send --to ADDRESS [--kind request|result|message|progress|error --text TEXT]
+  group create --title TITLE --member ADDRESS [--member ADDRESS ...]
+  group list | group show --group ID | group forget --group ID
+  send (--to ADDRESS | --group ID) [--kind request|result|message|progress|error --text TEXT]
        [--attach FILE ... --reply-to ID --conversation-id ID --ttl-seconds N]
        [--json FILE|-] (without --text or --json, read JSON stdin)
   receive [--limit N --wait-seconds N]
@@ -28,6 +35,7 @@ Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
   status --message ID
   attachments list --message ID
   attachments export --message ID --attachment ID --output FILE
+  codex wake --session ADDRESS|NATIVE_ID --socket ABSOLUTE_PATH
 
 Root options can appear anywhere. Output is JSON; credentials are never printed.
 Exports create files exclusively inside the registered session workspace.
@@ -211,7 +219,7 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
         const patch = { title: o.title, task_summary: o['task-summary'], project_label: o['project-label'], tags: o.tag };
         if (subcommand === 'register') {
           const client = required(o, 'client');
-          if (!['codex', 'claude-code'].includes(client)) throw new AppError('INVALID_INPUT', 'Client must be codex or claude-code');
+          if (!INTEGRATED_CLIENTS.includes(client)) throw new AppError('INVALID_INPUT', `Client must be one of ${INTEGRATED_CLIENTS.join(', ')}`);
           result = await admin('POST', '/local/sessions/register', { client_kind: client, native_id: required(o, 'native-id'), workspace: path.resolve(o.workspace || process.cwd()), ...patch });
           await saveBinding(stateDir, result);
         } else if (subcommand === 'update') { result = await request('PATCH', '/local/session', patch); }
@@ -225,12 +233,25 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
         for (const [key, value] of [['query', o.query], ['client_kind', o['client-kind']], ['project', o.project], ['peer', o.peer], ['refresh', o.refresh ? '1' : undefined]]) if (value !== undefined) query.set(key, value);
         result = await request('GET', `/local/sessions?${query}`); break;
       }
+      case 'group': {
+        if (p.length !== 2) throw new AppError('INVALID_INPUT', 'Unexpected group command argument');
+        if (subcommand === 'create') {
+          result = await request('POST', '/local/groups', { title: required(o, 'title'), members: o.member ?? [] });
+        } else if (subcommand === 'list') {
+          result = await request('GET', '/local/groups', undefined, { maxResponseBytes: 2 * LIMITS.snapshotBytes });
+        } else if (subcommand === 'show' || subcommand === 'forget') {
+          const group = identifier(required(o, 'group'), 'group ID');
+          result = await request(subcommand === 'show' ? 'GET' : 'DELETE', `/local/groups/${group}`);
+        } else throw new AppError('INVALID_INPUT', 'Use group create, group list, group show, or group forget');
+        break;
+      }
       case 'send': {
         one();
         if (o.text !== undefined && o.json !== undefined) throw new AppError('INVALID_INPUT', 'Use either --text or --json');
-        let envelope = o.text !== undefined ? { body: { text: o.text } } : await inputJson(o.json, stdin);
+        const envelope = o.text !== undefined ? { body: { text: o.text } } : await inputJson(o.json, stdin);
         if (o.to !== undefined) envelope.to = o.to;
-        if (!envelope.to) throw new AppError('INVALID_INPUT', 'Message requires --to ADDRESS or JSON to');
+        if (o.group !== undefined) envelope.group_id = o.group;
+        if ((envelope.to === undefined) === (envelope.group_id === undefined)) throw new AppError('INVALID_INPUT', 'Provide exactly one destination using --to ADDRESS, --group ID, or the JSON equivalent');
         if (o.kind !== undefined || envelope.kind === undefined) envelope.kind = o.kind || 'message';
         for (const [key, value] of [['reply_to', o['reply-to']], ['conversation_id', o['conversation-id']], ['ttl_seconds', integer(o['ttl-seconds'], 'TTL', { min: 1, max: 604800 })]]) if (value !== undefined) envelope[key] = value;
         if (envelope.attachments?.length) throw new AppError('INVALID_INPUT', 'Use --attach FILE to upload attachment bytes; JSON manifests alone are not accepted');
@@ -271,6 +292,26 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
           result = { message_id: message, attachment_id: attachmentId, ...exported };
         } else throw new AppError('INVALID_INPUT', 'Use attachments list or attachments export');
         break;
+      }
+      case 'codex': {
+        if (subcommand !== 'wake' || p.length !== 2) throw new AppError('INVALID_INPUT', 'Use codex wake --session ADDRESS --socket ABSOLUTE_PATH');
+        if (o.client && o.client !== 'codex') throw new AppError('INVALID_INPUT', 'Codex wake requires a Codex session');
+        const sessionId = required(o, 'session');
+        const { validateCodexSocket, watchCodexInbox } = await import('./codex-wake.mjs');
+        const socketPath = validateCodexSocket(required(o, 'socket'));
+        const codexBinding = await resolveBinding(stateDir, { session: sessionId, client: 'codex' });
+        const controller = new AbortController();
+        const stop = () => controller.abort();
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+        try {
+          await watchCodexInbox({ stateDir, binding: codexBinding, socketPath, signal: controller.signal,
+            onStatus: status => stdout.write(JSON.stringify(status) + '\n') });
+        } finally {
+          process.off('SIGINT', stop);
+          process.off('SIGTERM', stop);
+        }
+        return 0;
       }
       default: throw new AppError('INVALID_INPUT', `Unknown command ${command}; use --help`);
     }

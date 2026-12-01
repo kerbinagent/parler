@@ -104,7 +104,7 @@ export async function startDaemon({ stateDir = '.parler', workerIntervalMs = 100
   const requestBudget = new Map();
   const activeUploads = new Set();
   const inboxWaiters = new Map();
-  const info = { node_id: config.node_id, label: config.label, endpoint: config.endpoint, network_mode: config.network_mode, certificate, protocol: PROTOCOL, version: VERSION, limits: config.limits };
+  const info = { node_id: config.node_id, label: config.label, endpoint: config.endpoint, network_mode: config.network_mode, certificate, protocol: PROTOCOL, version: VERSION, limits: config.limits, group_chat: true };
 
   const persistPeers = () => { config.peers = [...peerMap.values()]; saveConfig(stateDir, config); dirty = true; };
   const outgoingPeers = () => [...peerMap.values()].filter(peer => peer.token && peer.endpoint && peer.certificate);
@@ -145,8 +145,9 @@ export async function startDaemon({ stateDir = '.parler', workerIntervalMs = 100
         reservationId = store.reserveBytes(session.session_id, total);
       } else {
         validateLocalInput(envelope);
+        const copies = envelope.group_id === undefined ? 1 : store.getGroup(localSession.session_id, envelope.group_id).members.length - 1;
         total = (envelope.attachments ?? []).reduce((sum, item) => sum + item.size_bytes, 0);
-        reservationId = store.reserveBytes(localSession.session_id, total);
+        reservationId = store.reserveBytes(localSession.session_id, total, total, copies);
       }
       activeUploads.add(reservationId);
       return reservationId;
@@ -171,7 +172,12 @@ export async function startDaemon({ stateDir = '.parler', workerIntervalMs = 100
 
   function validateLocalInput(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) fail('INVALID_INPUT', 'Invalid send input');
-    address(input.to);
+    if ((input.to === undefined) === (input.group_id === undefined)) fail('INVALID_INPUT', 'Send requires exactly one session destination or group ID');
+    if (input.group_id === undefined) address(input.to);
+    else {
+      identifier(input.group_id, 'group ID');
+      if (input.conversation_id !== undefined && input.conversation_id !== input.group_id) fail('INVALID_INPUT', 'Group messages must use the group conversation ID');
+    }
     if (!['message', 'request', 'progress', 'result', 'error'].includes(input.kind)) fail('INVALID_INPUT', 'Invalid message kind');
     if (!input.body || typeof input.body.text !== 'string') fail('INVALID_INPUT', 'Message body must contain text');
     attachmentManifest(input.attachments ?? [], config.limits);
@@ -208,11 +214,22 @@ export async function startDaemon({ stateDir = '.parler', workerIntervalMs = 100
   }
 
   async function commitUpload(upload, direction, localSession) {
-    const { reservationId, stagedAttachments } = upload;
+    const { envelope: input, reservationId, stagedAttachments } = upload;
     try {
-      let envelope = upload.envelope;
-      if (direction === 'outbox') {
-        const recipient = address(envelope.to);
+      if (direction === 'inbox') return putMessage({ direction, envelope: input, stagedAttachments, reservationId });
+
+      const owner = localSession.session_id;
+      let group;
+      let conversationId = input.conversation_id ?? randomUUID();
+      if (input.group_id !== undefined) {
+        const roster = store.getGroup(owner, input.group_id);
+        group = {
+          ...roster, message_id: randomUUID(),
+          reply_to: input.reply_to ? store.groupReplyId(owner, roster.id, input.reply_to) : null,
+        };
+        conversationId = roster.id;
+      } else {
+        const recipient = address(input.to);
         if (recipient.nodeId !== config.node_id) {
           const peer = peerMap.get(recipient.nodeId);
           if (!peer || !peer.token || !peer.endpoint) fail('PEER_NOT_PAIRED', 'Destination host is not paired', 403);
@@ -220,30 +237,31 @@ export async function startDaemon({ stateDir = '.parler', workerIntervalMs = 100
           const target = store.getSession(recipient.sessionId);
           if (!target || target.presence === 'closed' || target.closed) fail('SESSION_CLOSED', 'Destination session is closed', 410);
         }
-        let conversationId = envelope.conversation_id ?? randomUUID();
-        if (envelope.reply_to) {
-          const original = store.messageStatus(localSession.session_id, envelope.reply_to);
+        if (input.reply_to) {
+          const original = store.messageStatus(owner, input.reply_to);
           const originalEnvelope = original.envelope ?? original;
           if (originalEnvelope.conversation_id) {
-            if (envelope.conversation_id && envelope.conversation_id !== originalEnvelope.conversation_id) fail('INVALID_INPUT', 'Reply must use the original conversation');
+            if (input.conversation_id && input.conversation_id !== originalEnvelope.conversation_id) fail('INVALID_INPUT', 'Reply must use the original conversation');
             conversationId = originalEnvelope.conversation_id;
           }
         }
-        const now = Date.now();
-        const ttl = envelope.ttl_seconds ?? config.timing.ttlSeconds;
-        const attachments = stagedAttachments.map(item => ({ ...item, id: randomUUID() }));
-        envelope = {
-          protocol: PROTOCOL, id: randomUUID(), conversation_id: conversationId,
-          from: localSession.address, to: envelope.to, kind: envelope.kind,
-          reply_to: envelope.reply_to ?? null,
-          created_at: new Date(now).toISOString(), expires_at: new Date(now + ttl * 1000).toISOString(),
-          body: envelope.body,
-          attachments: attachments.map(({ path, ...descriptor }) => descriptor),
-        };
-        stagedAttachments.splice(0, stagedAttachments.length, ...attachments);
       }
-      validateEnvelope(envelope, config.limits);
-      return putMessage({ direction, envelope, stagedAttachments, reservationId });
+      const now = Date.now();
+      const ttl = input.ttl_seconds ?? config.timing.ttlSeconds;
+      const attachments = stagedAttachments.map(item => ({ ...item, id: randomUUID() }));
+      const shared = {
+        protocol: PROTOCOL, conversation_id: conversationId, from: localSession.address, kind: input.kind,
+        reply_to: group ? null : input.reply_to ?? null,
+        created_at: new Date(now).toISOString(), expires_at: new Date(now + ttl * 1000).toISOString(),
+        body: input.body, attachments: attachments.map(({ path, ...descriptor }) => descriptor),
+      };
+      stagedAttachments.splice(0, stagedAttachments.length, ...attachments);
+      if (!group) {
+        return putMessage({ direction, envelope: { ...shared, id: randomUUID(), to: input.to }, stagedAttachments, reservationId });
+      }
+      const envelopes = group.members.filter(to => to !== localSession.address).map(to => ({ ...shared, id: randomUUID(), to, group }));
+      store.putMessages({ direction, envelopes, stagedAttachments, reservationId });
+      return store.groupMessageStatus(owner, group.message_id);
     } finally {
       activeUploads.delete(reservationId);
       store.releaseReservation(reservationId);
@@ -338,6 +356,19 @@ export async function startDaemon({ stateDir = '.parler', workerIntervalMs = 100
         const sessions = result.sessions.map(item => ({ ...item, host_label: item.node_id === config.node_id ? config.label : peerMap.get(item.node_id)?.label ?? item.node_id }));
         json(response, 200, { ...result, sessions, ...(refresh ? { refresh } : {}) }); return;
       }
+      if (route === '/local/groups') {
+        if (method === 'GET') { json(response, 200, store.listGroups(id)); return; }
+        if (method === 'POST') {
+          if (session.presence === 'closed' || session.closed) fail('SESSION_CLOSED', 'Resume session before creating a group', 410);
+          const input = await readJson(request, config.limits.envelopeBytes);
+          json(response, 201, store.createGroup(id, input)); return;
+        }
+      }
+      const groupRoute = /^\/local\/groups\/([A-Za-z0-9_-]+)$/.exec(route);
+      if (groupRoute) {
+        if (method === 'GET') { json(response, 200, store.getGroup(id, groupRoute[1])); return; }
+        if (method === 'DELETE') { json(response, 200, store.forgetGroup(id, groupRoute[1])); return; }
+      }
       if (route === '/local/messages' && method === 'POST') {
         if (session.presence === 'closed' || session.closed) fail('SESSION_CLOSED', 'Resume session before sending', 410);
         const upload = await parseUpload(request, { localSession: session });
@@ -363,6 +394,13 @@ export async function startDaemon({ stateDir = '.parler', workerIntervalMs = 100
         const input = await readJson(request, config.limits.envelopeBytes);
         if (!ALLOWED_EVENTS.has(input.event)) fail('INVALID_INPUT', 'Unsupported lifecycle event');
         json(response, 200, store.pendingNotice(id, { event: input.event, stop_hook_active: !!input.stop_hook_active })); return;
+      }
+      if ((route === '/local/notices' && method === 'GET') || (route === '/local/notices/wake' && method === 'POST')) {
+        if (session.client_kind !== 'codex') fail('FORBIDDEN', 'Codex session credential required', 403);
+        if (session.presence === 'closed' || session.closed) fail('SESSION_CLOSED', 'Resume session to enable Codex wake notices', 410);
+        if (method === 'GET') { json(response, 200, store.pendingWakeIds(id)); return; }
+        const input = await readJson(request, config.limits.envelopeBytes);
+        json(response, 200, store.markWakeIds(id, input.wake_ids)); return;
       }
       const match = /^\/local\/messages\/([A-Za-z0-9_-]+)(?:\/(ack|attachments)(?:\/([A-Za-z0-9_-]+))?)?$/.exec(route);
       if (match) {
@@ -442,6 +480,7 @@ export async function startDaemon({ stateDir = '.parler', workerIntervalMs = 100
         else {
           const peerInfo = await requestPeer(peer, { nodeId: config.node_id, path: '/v0/info' });
           if (peerInfo.node_id !== peer.node_id || peerInfo.protocol !== PROTOCOL) fail('UNSUPPORTED_PROTOCOL', 'Peer identity/protocol mismatch');
+          if (envelope.group && peerInfo.group_chat !== true) fail('GROUP_CHAT_UNSUPPORTED', 'Peer does not advertise group chat support');
           const limits = peerInfo.limits;
           if ((envelope.attachments ?? []).length) {
             if (!limits) fail('ATTACHMENTS_UNSUPPORTED', 'Peer does not advertise attachment support');
@@ -460,7 +499,8 @@ export async function startDaemon({ stateDir = '.parler', workerIntervalMs = 100
       store.setDeliveryResult(envelope.id, { status: receipt.status, retryAt: Date.now() + Math.max(1000, config.timing.snapshotSeconds * 1000) });
     } catch (error) {
       if (closed) return;
-      const terminal = error instanceof AppError && !error.retryable && error.status >= 400 && error.status < 500 && ![404, 408, 429].includes(error.status);
+      const missingGroupDestination = envelope.group && envelope.status !== 'persisted_remote' && error.code === 'NOT_FOUND';
+      const terminal = error instanceof AppError && !error.retryable && error.status >= 400 && error.status < 500 && (missingGroupDestination || ![404, 408, 429].includes(error.status));
       const backoff = Math.min(60000, 500 * 2 ** Math.min(envelope.attempts ?? 0, 7)) + Math.floor(Math.random() * 250);
       store.setDeliveryResult(envelope.id, { status: terminal ? 'rejected' : envelope.status === 'persisted_remote' ? 'persisted_remote' : 'retry', error: error.code ?? 'DELIVERY_UNAVAILABLE', retryAt: Date.now() + backoff });
     }

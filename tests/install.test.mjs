@@ -48,3 +48,32 @@ test('configuration admits tailnet peers only in explicit tailscale mode', t => 
   config.network_mode = 'invalid';
   assert.throws(() => saveConfig(stateDir, config), { code: 'INVALID_STATE' });
 });
+
+test('Antigravity installation is opt-in and preserves named hook groups', t => {
+  const home = mkdtempSync(join(tmpdir(), 'parler-install-agy-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const geminiConfig = join(home, '.gemini', 'config');
+  const target = join(geminiConfig, 'hooks.json');
+  mkdirSync(geminiConfig, { recursive: true });
+  const original = { formatter: { PostToolUse: [{ matcher: 'edit_file', hooks: [{ command: 'custom-format' }] }] }, parler: { enabled: false } };
+  const originalContent = `\uFEFF${JSON.stringify(original)}`;
+  writeFileSync(target, originalContent);
+  const options = { home, codexHome: join(home, '.codex'), claudeHome: join(home, '.claude') };
+  assert.equal(installLocal({ ...options, dryRun: true }).changed_files.includes(target), false);
+  const plan = installLocal({ ...options, agy: true, dryRun: true });
+  assert.ok(plan.changed_files.includes(target));
+  assert.equal(readFileSync(target, 'utf8'), originalContent);
+  const result = installLocal({ ...options, agy: true });
+  assert.equal(result.backups.length, 1);
+  assert.equal(readFileSync(result.backups[0], 'utf8'), originalContent);
+  const installed = JSON.parse(readFileSync(target, 'utf8'));
+  assert.deepEqual(installed.formatter, original.formatter);
+  assert.equal(installed.parler.enabled, false);
+  for (const event of ['SessionStart', 'PreInvocation', 'Stop']) {
+    assert.equal(installed.parler[event].length, 1);
+    const [handler] = installed.parler[event];
+    assert.equal(handler.timeout, 3);
+    assert.match(handler.command, new RegExp(`--client agy .* --event ${event}$`));
+  }
+  assert.deepEqual(installLocal({ ...options, agy: true }).changed_files, []);
+});
