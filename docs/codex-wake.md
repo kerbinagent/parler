@@ -4,7 +4,9 @@ Parler's host daemon queues an inbox notice when committed mail becomes availabl
 
 The daemon uses the `codex` on its `PATH` and the same local Codex state as the enrolled sessions. Run the daemon under the Codex user account and keep any custom Codex profile or state settings consistent. Both the shared Codex App Server and standalone local Codex sessions can consume the native queue from the same state. An idle thread starts a turn when Codex processes the notice. An active thread continues its current turn, and an unloaded saved thread can process the notice when it next opens. [Codex queue command](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/tui/src/session_queue_commands.rs#L33-L95) · [Cross-process queue dispatch](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/ext/queue/src/service.rs#L90-L244)
 
-The notice gives Codex a fixed command to check its own Parler inbox. The main session reads and acknowledges messages through the CLI. The daemon records an announcement after Codex accepts it, and backs off and retries when the queue command fails. An interruption during handoff can produce a duplicate inbox notice. An accepted notice stays in the native Codex queue if the Parler daemon exits.
+The notice gives Codex one command to check its own Parler inbox for direct and group messages. A message's `group` field identifies its room. The daemon queues a notice when at least one available inbox message still needs one. If that mail is claimed, acknowledged, or expires while the notice waits in Codex's queue, the eventual inbox check can be empty.
+
+The main session reads and acknowledges messages through the CLI. The daemon records an announcement after Codex accepts it, and backs off and retries when the queue command fails. An interruption during handoff can produce a duplicate inbox notice. An accepted notice stays in the native Codex queue if the Parler daemon exits.
 
 Set `PARLER_CODEX_WAKE=0` in the Parler daemon's environment to disable automatic scheduling on that host. The inbox and hook notices remain available.
 

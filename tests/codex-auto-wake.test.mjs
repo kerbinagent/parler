@@ -57,6 +57,11 @@ test('native worker queues one fixed notice for the enrolled main thread and lea
     { ...first, session_id: 'claude', client_kind: 'claude-code' },
     first,
   ] });
+  mail.set(first.session_id, []);
+  await worker.tick();
+  assert.deepEqual(await calls(), [], 'no eligible inbox mail leaves the native queue untouched');
+  mail.set(first.session_id, [wakeId]);
+
   const active = worker.tick();
   assert.equal(worker.tick(), active, 'concurrent ticks share one child');
   await active;
@@ -65,7 +70,9 @@ test('native worker queues one fixed notice for the enrolled main thread and lea
   assert.equal(extra, undefined);
   assert.equal(call.args.length, 5);
   assert.deepEqual(call.args.slice(0, 4), ['queue', '--thread', first.native_id, '--message']);
+  assert.match(call.args[4], /Parler inbox once for direct messages and group chat messages/);
   assert.match(call.args[4], /--session 'node\/one' receive --limit 100/);
+  assert.match(call.args[4], /identified by group\.id/);
   assert.match(call.args[4], /only work the user has already authorized/);
   assert.doesNotMatch(call.args[4], /private-session-token|b{64}/);
   assert.deepEqual(marks, [{ id: first.session_id, ids: [wakeId] }]);
