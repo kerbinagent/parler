@@ -4,7 +4,7 @@
 
 Let explicitly enrolled Codex, Claude Code, and other tool-capable agent sessions exchange questions, task requests, progress, results, deliverable attachments, and artifact references within the user's private network. The network can include multiple user-owned hosts and multiple sessions per host. Machines may belong to the same tailnet. Communication is asynchronous: a session can send a message while its peer is busy or offline.
 
-The repository implements the daemon, CLI, private HTTPS transport, discovery, direct and group messaging, attachments, client hooks, and a local Codex wake watcher. The default `private` mode uses literal private LAN endpoints. The explicit `tailscale` mode permits encrypted Tailscale relay fallback. [Setup and examples](../README.md)
+The repository implements the daemon, CLI, private HTTPS transport, session and room discovery, direct and group messaging, attachments, client hooks, automatic Codex wake, and a read-only loopback console. The default `private` mode uses literal private LAN endpoints. The explicit `tailscale` mode permits encrypted Tailscale relay fallback. [Setup and examples](../README.md)
 
 ## Required locality
 
@@ -30,7 +30,7 @@ The local adapter binds a session credential at startup. The model cannot impers
 
 The shared envelope supports messages between Codex, Claude Code, and Antigravity CLI. Each session advertises its client kind, protocol, supported message types, and delivery modes. Authorization comes from pairing and session credentials. [Session discovery fields](discovery-v0.md)
 
-Negotiate compatible protocol features and attachment limits before sending. The user enables automatic wake separately on each Codex thread.
+Negotiate compatible protocol features and attachment limits before sending. The receiving daemon requests automatic wake for enrolled main Codex threads.
 
 Each daemon keeps a local table mapping paired node IDs to approved private endpoints and credentials. A sender addresses `<node_id>/<session_id>` and the daemon routes directly to that host. Sessions on the same host use local delivery without network forwarding. There is no global broker, transit routing, or multi-hop gossip in version 0. Daemons broadcast their own enrolled session advertisements to authorized paired peers and can refresh through peer listing queries. Listing searches this local cache and reports unavailable/stale hosts explicitly rather than treating their sessions as gone. See [session discovery](discovery-v0.md) for titles, matching, freshness, and announcement semantics.
 
@@ -88,9 +88,11 @@ The daemon supplies sender identity, IDs, and timestamps. Maximum encoded envelo
 
 ### Group messages
 
-Group-capable peers advertise `group_chat: true` in `/v0/info`. A group delivery uses the same envelope and one `to` per copy. Its `group` object contains `id`, `nonce`, `title`, `members`, `message_id`, and `reply_to`. The roster lists 2–16 sorted, unique session addresses, including `from` and `to`. Its `id` is the hex SHA-256 of the canonical JSON object containing `nonce`, `title`, and `members`, and becomes the envelope's `conversation_id`. Each copy has its own delivery `id`, and all copies share `group.message_id`. Group replies set `group.reply_to` to the original logical group message ID and use `null` for the top-level `reply_to`.
+Groups with mutable membership require the `managed_groups: true` capability in `/v0/info`. The daemon allocates a stable room ID from the SHA-256 of a canonical object containing the creator's address and a random nonce. Its creating node owns the room and increments the room's revision for membership, title, and nickname changes. Older fixed-roster envelopes use `group_chat: true` and retain their original IDs.
 
-Each sender queues all its copies in one SQLite commit. Every copy uses the ordinary pairwise ACLs, durable receipt, acknowledgment, and retry workflow. The recipient learns its group roster in the same commit as its fully verified inbox copy. This lets every member reply using its own paired connections. Group rosters stay fixed per ID. Creating another roster gives it a new conversation ID.
+Managed rooms appear in filtered snapshots from their authority. A separate group announcement carries the records when the session snapshot reaches its byte limit. Invited sessions become members as those records arrive. Open rooms can be discovered and joined by authorized paired sessions. Peer room operations use `GET /v0/groups/{id}?actor=ADDRESS` and `POST /v0/groups/{id}/{action}`. The authority checks the authenticated node, actor, and pair ACLs. A personal room alias stays on its owning session's daemon.
+
+Each delivery has one `to` and a unique delivery `id`, and all copies share a logical `group.message_id`. The room ID becomes the envelope's `conversation_id`. Group replies put the earlier logical message ID in `group.reply_to`. Managed sends use the current room membership and both sides check authority before transferring to or from another member. The sender queues its copies in one SQLite commit. Each copy uses the usual pairwise ACLs, durable attachment receipt, acknowledgment, and retry workflow.
 
 ## Network endpoints and delivery
 
@@ -134,13 +136,13 @@ Hook context contains only fixed local guidance and validated routing metadata/m
 
 Codex and Claude Code serialize `Stop` continuation using `decision: block` and a reason. The daemon tracks announcements atomically and bounds the number of continuations. Antigravity uses native context injection and uses `Stop` to update presence.
 
-Hooks run at lifecycle events. Mail received in between remains in the local inbox for the next event, an explicit receive, or an opted-in Codex wake watcher.
+Hooks run at lifecycle events. The receiving daemon can wake enrolled main Codex threads for mail that arrives between events.
 
 Before installation, verify the target client's version and hook support, and follow its normal hook trust/configuration flow. Codex requires review/trust of non-managed hook definitions. The repository does not install or enable hooks automatically.
 
 ## Automatic Codex delivery
 
-Run a watcher for one local binding and an idle main thread open on the same Codex App Server. It checks the local inbox for committed mail and submits fixed inbox-check guidance to Codex's native queue through a Unix socket. The model reads message contents through the normal CLI workflow. A durable wake marker records each accepted batch separately from hook announcements and inbox acknowledgments. An interruption during handoff can produce another notice for the same pending mail. [Codex watcher setup](codex-wake.md)
+The daemon finds committed, receivable inbox mail for enrolled main Codex threads and passes fixed inbox-check guidance to the installed Codex CLI's native queue. The owning Codex process dispatches it when able to start an idle turn. A durable wake marker records each accepted batch separately from hook announcements and inbox acknowledgments. An interruption during handoff can produce another notice for the same pending mail. [Automatic Codex wake](codex-wake.md)
 
 ## Implementation milestones
 
@@ -149,8 +151,8 @@ The milestones below have implementations and automated coverage using local dae
 1. Local daemon and CLI: session identity, SQLite persistence, attachment staging/storage/export, inbox leases, acknowledgments, and two-process messaging on one machine.
 2. Direct private transport: explicit pairing, pinned HTTPS forwarding with attachments, retries, deduplication, expiry, and restart recovery. Validate on two machines with external network access blocked for the daemons. Strict-local tailnet operation would require an additional verified relay-exclusion design; explicit Tailscale mode permits relay fallback.
 3. Session-bound hooks and CLI workflows for Codex, Claude Code, and Antigravity CLI.
-4. Group chat with a shared conversation ID and separately tracked deliveries.
-5. Optional idle wake for an enrolled main Codex thread on the local App Server.
+4. Discovered rooms with mutable metadata, shared conversation IDs, and separately tracked deliveries.
+5. Host-managed idle wake and a read-only loopback console.
 
 Meaningful acceptance checks include lost HTTP responses after persistence, duplicate retransmission, receiver restart, expired leases, sender spoofing, cross-session access denial, and a complete request/result exchange. Verify direct private routing with packet capture, successful transport while daemon internet access is blocked, and local queueing when the private route fails. A deployment claiming strict-local tailnet operation would also need proof that no message is sent through DERP during startup or after direct connectivity fails; explicit Tailscale mode does not make that claim.
 

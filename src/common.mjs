@@ -6,6 +6,7 @@ export const VERSION = '0.1.0';
 export const MiB = 1024 * 1024;
 export const MAX_RECEIVE_WAIT_SECONDS = 3600;
 export const MAX_GROUP_MEMBERS = 16;
+export const MAX_GROUP_RECORD_BYTES = 8192;
 export const MAX_SESSION_GROUPS = 256;
 export const INTEGRATED_CLIENTS = Object.freeze(['codex', 'claude-code', 'agy']);
 export const LIMITS = Object.freeze({
@@ -77,18 +78,42 @@ export function address(value) {
 export function groupId({ nonce, title, members }) {
   return sha256(canonicalJson({ nonce, title, members }));
 }
-export function groupRoster(group) {
-  if (!group || typeof group !== 'object' || Array.isArray(group)) fail('INVALID_INPUT', 'Invalid group roster');
-  const { id, nonce, title, members } = group;
-  identifier(nonce, 'group nonce');
-  cleanText(title, 'group title', 80);
-  if (!Array.isArray(members) || members.length < 2 || members.length > MAX_GROUP_MEMBERS) {
-    fail('INVALID_INPUT', `A group must have 2–${MAX_GROUP_MEMBERS} members`);
+export function managedGroupId({ owner, nonce }) {
+  return sha256(canonicalJson({ owner, nonce }));
+}
+function groupMembers(members, minimum) {
+  if (!Array.isArray(members) || members.length < minimum || members.length > MAX_GROUP_MEMBERS) {
+    fail('INVALID_INPUT', `A group must have ${minimum}–${MAX_GROUP_MEMBERS} members`);
   }
   for (const [index, member] of members.entries()) {
     address(member);
     if (index > 0 && members[index - 1] >= member) fail('INVALID_INPUT', 'Group members must be sorted and unique');
   }
+}
+export function groupRoster(group) {
+  if (!group || typeof group !== 'object' || Array.isArray(group)) fail('INVALID_INPUT', 'Invalid group roster');
+  const { id, nonce, title, members } = group;
+  identifier(nonce, 'group nonce');
+  cleanText(title, 'group title', 80);
+  if (group.version === 1) {
+    const { owner, revision, open, aliases } = group;
+    address(owner);
+    groupMembers(members, 1);
+    if (id !== managedGroupId({ owner, nonce }) || !members.includes(owner)) fail('INVALID_INPUT', 'Invalid managed group identity');
+    if (!Number.isSafeInteger(revision) || revision < 1 || typeof open !== 'boolean') fail('INVALID_INPUT', 'Invalid managed group metadata');
+    if (!aliases || typeof aliases !== 'object' || Array.isArray(aliases) || Object.keys(aliases).length > members.length) {
+      fail('INVALID_INPUT', 'Invalid managed group aliases');
+    }
+    for (const [member, alias] of Object.entries(aliases)) {
+      if (!members.includes(member)) fail('INVALID_INPUT', 'Only group members can have nicknames');
+      cleanText(alias, 'group nickname', 80);
+    }
+    const record = { version: 1, id, owner, nonce, revision, title, members, open, aliases: { ...aliases } };
+    if (Buffer.byteLength(JSON.stringify(record)) > MAX_GROUP_RECORD_BYTES) fail('LIMIT_EXCEEDED', 'Group metadata is too large', 413);
+    return record;
+  }
+  if (group.version !== undefined) fail('UNSUPPORTED_PROTOCOL', 'Unsupported group version');
+  groupMembers(members, 2);
   if (id !== groupId({ nonce, title, members })) fail('INVALID_INPUT', 'Group ID does not match its roster');
   return { id, nonce, title, members };
 }

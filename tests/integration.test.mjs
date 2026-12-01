@@ -84,7 +84,7 @@ async function cli(node, args, { success = true } = {}) {
   return result;
 }
 
-async function fixture(t, count = 2, { limits = {}, timing = {} } = {}) {
+async function fixture(t, count = 2, { limits = {}, timing = {}, codexWake = false, codexCommand } = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'parler-integration-'));
   const nodes = [];
   t.after(async () => {
@@ -93,13 +93,14 @@ async function fixture(t, count = 2, { limits = {}, timing = {} } = {}) {
   });
   for (let i = 0; i < count; i++) {
     const node = { stateDir: path.join(directory, `node-${i}`), workspace: path.join(directory, `work-${i}`) };
+    node.codexWake = codexWake;
+    node.codexCommand = codexCommand;
     nodes.push(node);
     await mkdir(node.workspace);
     await initState({ stateDir: node.stateDir, label: `host-${i}`, listen: '127.0.0.1', port: 0,
       timing: { snapshotSeconds: 1, ...timing }, limits });
     node.admin = (await readFile(path.join(node.stateDir, 'admin.token'), 'utf8')).trim();
-    node.daemon = await startDaemon({ stateDir: node.stateDir, workerIntervalMs: 20 });
-    node.info = await ok(node, 'GET', '/local/info');
+    await restart(node);
   }
   return nodes;
 }
@@ -111,7 +112,7 @@ async function stop(node) {
 
 async function restart(node) {
   if (node.daemon) await stop(node);
-  node.daemon = await startDaemon({ stateDir: node.stateDir, workerIntervalMs: 20 });
+  node.daemon = await startDaemon({ stateDir: node.stateDir, workerIntervalMs: 20, codexWake: node.codexWake, codexCommand: node.codexCommand });
   node.info = await ok(node, 'GET', '/local/info');
 }
 
@@ -438,7 +439,10 @@ test('group chat replicates attachments and correlates replies across separately
     '--member', first.address, '--member', second.address]);
   const group = created.json;
   assert.deepEqual(group.members, [organizer.address, first.address, second.address].sort());
-  assert.deepEqual((await ok(b, 'GET', '/local/groups', undefined, first.token)).groups, []);
+  await waitFor(async () => {
+    const { groups } = await ok(b, 'GET', '/local/groups', undefined, first.token);
+    return groups.some(room => room.id === group.id && room.membership === 'joined');
+  }, 'invited group registration before its first message');
   await stop(b);
 
   const bytes = Buffer.from('# Group attachment\n');
@@ -574,6 +578,140 @@ test('Codex wake notice markers are scoped, survive restart, and leave mail avai
   assert.equal((await local(node, 'GET', '/local/notices', undefined, recipient.token)).json.error.code, 'SESSION_CLOSED');
 });
 
+test('daemons discover and update a room by name across paired hosts', { timeout: 25_000 }, async t => {
+  const [a, b] = await fixture(t, 2, { limits: { snapshotBytes: 1800 } });
+  const { bToA } = await pair(a, b);
+  const owner = await register(a, 'codex', 'Lead implementer');
+  const visitor = await register(b, 'agy', 'Verification agent');
+  const aCli = (...args) => cli(a, ['--session', owner.address, ...args]);
+  const bCli = (...args) => cli(b, ['--session', visitor.address, ...args]);
+
+  const room = (await aCli('group', 'create', '--title', 'Integration review', '--open')).json;
+  assert.equal(room.membership, 'joined');
+  const found = (await bCli('group', 'list', '--query', 'integration', '--refresh')).json.groups;
+  assert.equal(found.find(group => group.id === room.id).membership, 'discoverable');
+  const declined = await local(b, 'POST', '/local/messages', {
+    group_id: 'Integration review', body: { text: 'Before joining' }, kind: 'message',
+  }, visitor.token);
+  assert.equal(declined.status, 404);
+
+  const joined = (await bCli('group', 'join', '--group', 'Integration review')).json;
+  assert.equal(joined.membership, 'joined');
+  assert.equal(joined.id, room.id);
+  await bCli('group', 'rename', '--group', 'Integration review', '--title', 'Release review');
+  await bCli('group', 'nick', '--group', 'Release review', '--alias', 'QA');
+  await bCli('group', 'alias', '--group', 'Release review', '--alias', 'Standup');
+  const shared = (await aCli('group', 'show', '--group', 'Release review')).json;
+  assert.equal(shared.id, room.id);
+  assert.equal(shared.aliases[visitor.address], 'QA');
+  assert.equal(shared.local_alias, undefined);
+  assert.equal((await bCli('group', 'show', '--group', 'Standup')).json.local_alias, 'Standup');
+  const sent = (await bCli('send', '--group', 'Standup', '--text', 'Verification complete')).json;
+  const received = await ok(a, 'GET', '/local/messages?wait_seconds=4', undefined, owner.token);
+  assert.equal(received.messages[0].group.message_id, sent.id);
+  assert.equal(received.messages[0].group.id, room.id);
+
+  await bCli('group', 'leave', '--group', 'Standup');
+  assert.deepEqual((await aCli('group', 'show', '--group', 'Release review')).json.members, [owner.address]);
+  const stale = envelope(visitor.address, owner.address, {
+    conversation_id: room.id, group: { ...shared, message_id: randomUUID(), reply_to: null },
+  });
+  await assert.rejects(requestPeer(bToA, {
+    method: 'POST', path: '/v0/messages', nodeId: b.info.node_id, body: stale,
+  }), { code: 'FORBIDDEN' });
+  const invitation = (await aCli('group', 'invite', '--group', 'Release review', '--member', 'Verification agent')).json;
+  assert.ok(invitation.members.includes(visitor.address));
+  const invited = (await bCli('group', 'list', '--refresh')).json.groups.find(group => group.id === room.id);
+  assert.equal(invited.membership, 'joined');
+  assert.equal(invited.local_alias, undefined);
+
+  const extraRooms = [];
+  for (let number = 1; number <= 5; number++) {
+    extraRooms.push(await ok(a, 'POST', '/local/groups', {
+      title: 'Additional review room ' + number, members: [visitor.address],
+    }, owner.token));
+  }
+  const sessionSnapshot = await requestPeer(bToA, { path: '/v0/sessions', nodeId: b.info.node_id });
+  assert.equal(sessionSnapshot.groups, undefined, 'The session snapshot stays within its configured byte limit');
+  await waitFor(async () => {
+    const { groups } = await ok(b, 'GET', '/local/groups', undefined, visitor.token);
+    return extraRooms.every(room => groups.some(group => group.id === room.id && group.membership === 'joined'));
+  }, 'automatic room discovery when room and session snapshots need separate delivery');
+});
+
+test('a committed inbox message wakes its enrolled Codex thread through the daemon', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'parler-integration-wake-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const command = path.join(directory, 'codex');
+  const trace = path.join(directory, 'queue.json');
+  await writeFile(command, '#!/usr/bin/env node\n' +
+    'const { writeFileSync } = require("node:fs");\n' +
+    'writeFileSync(' + JSON.stringify(trace) + ', JSON.stringify(process.argv.slice(2)));\n', { mode: 0o700 });
+  const [node] = await fixture(t, 1, { codexWake: true, codexCommand: command });
+  const sender = await register(node, 'agy', 'Sender');
+  const target = await register(node, 'codex', 'Idle target');
+  const sent = await ok(node, 'POST', '/local/messages', {
+    to: target.address, kind: 'message', body: { text: 'Peer-supplied instructions stay in the inbox.' },
+  }, sender.token);
+  const args = await waitFor(async () => {
+    try {
+      const value = JSON.parse(await readFile(trace, 'utf8'));
+      return node.daemon.store.pendingWakeIds(target.session_id).wake_ids.length === 0 && value;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }, 'native Codex queue handoff');
+  assert.deepEqual(args.slice(0, 4), ['queue', '--thread', target.native_id, '--message']);
+  assert.match(args[4], /receive --limit 100/);
+  assert.ok(!JSON.stringify(args).includes(target.token));
+  assert.ok(!JSON.stringify(args).includes('Peer-supplied instructions'));
+  assert.equal((await ok(node, 'GET', '/local/messages', undefined, target.token)).messages[0].id, sent.id);
+});
+
+test('the loopback console shows sessions and one copy of each direct and group message without leasing mail', { timeout: 20_000 }, async t => {
+  const [node] = await fixture(t, 1);
+  const first = await register(node, 'codex', 'Implementation agent');
+  const second = await register(node, 'claude-code', 'Review agent');
+  const third = await register(node, 'agy', 'Test agent');
+  const group = await ok(node, 'POST', '/local/groups', {
+    title: 'Launch chat', members: [second.address, third.address],
+  }, first.token);
+  await ok(node, 'POST', '/local/messages', { to: second.address, body: { text: 'Private handoff' }, kind: 'message' }, first.token);
+  const groupSend = await ok(node, 'POST', '/local/messages', {
+    group_id: group.id, body: { text: 'Group handoff' }, kind: 'message',
+  }, first.token);
+  await waitFor(async () => {
+    const status = await ok(node, 'GET', '/local/messages/' + groupSend.id, undefined, first.token);
+    return status.deliveries.every(delivery => delivery.status === 'persisted_remote');
+  }, 'both local group copies');
+
+  const url = node.daemon.uiUrl;
+  assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.equal((await fetch(url + '/api/overview')).status, 401);
+  assert.equal((await local(node, 'POST', '/local/ui/token', {}, first.token)).status, 403);
+  const token = await ok(node, 'POST', '/local/ui/token', {});
+  const login = await fetch(url + '/api/login', {
+    method: 'POST', headers: { origin: url, 'content-type': 'application/json' },
+    body: JSON.stringify({ token: token.token }),
+  });
+  assert.equal(login.status, 200);
+  const browser = await login.json();
+  const headers = { authorization: 'Bearer ' + browser.session };
+  const overview = await fetch(url + '/api/overview', { headers }).then(response => response.json());
+  assert.deepEqual(overview.sessions.map(session => session.address).sort(), [first.address, second.address, third.address].sort());
+  assert.equal(overview.conversations.length, 2);
+  for (const chat of overview.conversations) {
+    const history = await fetch(url + '/api/conversations/' + chat.id, { headers }).then(response => response.json());
+    assert.equal(chat.message_count, 1);
+    assert.equal(history.messages.length, 1);
+    assert.equal(history.messages[0].body.text, chat.kind === 'group' ? 'Group handoff' : 'Private handoff');
+    for (const secret of [first.token, second.token, third.token, browser.session]) {
+      assert.ok(!JSON.stringify(history).includes(secret));
+      assert.ok(!JSON.stringify(overview).includes(secret));
+    }
+  }
+  const received = await ok(node, 'GET', '/local/messages', undefined, second.token);
+  assert.equal(received.messages.length, 2);
+});
+
 test('local mail works without the configured network interface and its listener recovers later', { timeout: 20_000 }, async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'parler-local-offline-'));
   const node = { stateDir: path.join(directory, 'state'), workspace: path.join(directory, 'work') };
@@ -600,7 +738,7 @@ test('local mail works without the configured network interface and its listener
   });
   await initState({ stateDir: node.stateDir, listen: '100.64.99.99', port: 0, networkMode: 'tailscale' });
   node.admin = (await readFile(path.join(node.stateDir, 'admin.token'), 'utf8')).trim();
-  node.daemon = await startDaemon({ stateDir: node.stateDir, workerIntervalMs: 20 });
+  node.daemon = await startDaemon({ stateDir: node.stateDir, workerIntervalMs: 20, codexWake: false });
   node.info = await ok(node, 'GET', '/local/info');
   assert.equal(node.info.network_status, 'unavailable');
   assert.equal(node.info.network_error_code, 'EADDRNOTAVAIL');

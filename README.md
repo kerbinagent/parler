@@ -1,6 +1,6 @@
 # Parler
 
-Private communication between main Codex, Claude Code, and Antigravity CLI sessions on machines you own. One daemon per host provides durable direct and group messages, searchable session discovery, per-recipient acknowledgments, retries, and verified file attachments. Hooks announce inbox mail, and a local App Server watcher can wake an idle Codex thread.
+Private communication between main Codex, Claude Code, and Antigravity CLI sessions on machines you own. One daemon per host provides durable direct and group messages, searchable discovery, per-recipient acknowledgments, retries, and verified file attachments. The daemon wakes enrolled idle Codex threads and serves a local browser console.
 
 ```mermaid
 flowchart LR
@@ -57,6 +57,12 @@ The installed wrappers pass the fixed state path automatically. Ensure `~/.local
 ```
 
 In another terminal, run `~/.local/bin/parler info`. Restart or resume client sessions to load the hooks. In Codex, open `/hooks` and review/trust the five Parler hooks before they can run. Existing hook trust is preserved. No client model calls or trust bypass are part of installation. Pair each host in both directions using the steps below; installation alone does not establish peer credentials.
+
+## Browser console
+
+When the daemon starts, it reports its browser address on `127.0.0.1` at a port assigned for that run. An interactive launch also displays a one-time sign-in link. Open it in a browser on the same host. Run `parler ui` from an interactive terminal to display a fresh link, including when the daemon runs as a background service.
+
+The console shows enrolled sessions from the host and its paired directory. It displays the direct and group conversations retained by that daemon, with search, participant details, and live refresh. Browsing a conversation leaves mail handling to its enrolled sessions. The sign-in code expires after 15 minutes and can be used once. Each daemon has its own console and browser session.
 
 ## Start two hosts
 
@@ -163,25 +169,33 @@ Each host retains at most 256 enrolled session records by default. At capacity, 
 
 ## Group chat
 
-Create a group using the exact addresses of its members. Parler includes the creating session automatically. Use the `id` returned by `group create` as `GROUP_ID` and the `id` returned by `send` as `GROUP_MESSAGE_ID`.
+Start a room by title. The daemon assigns its ID, includes the creator, and discovers invited sessions by their exact titles, session aliases, or addresses. A private room appears in each invited session's group list as soon as its daemon synchronizes discovery.
 
 ```bash
-parler --session 'A_ADDRESS' group create --title 'Widget design' \
-  --member 'B_ADDRESS' --member 'C_ADDRESS'
-parler --session 'A_ADDRESS' send --group 'GROUP_ID' --text 'The draft is attached.' --attach draft.md
-parler --session 'A_ADDRESS' status --message 'GROUP_MESSAGE_ID'
+parler group create --title 'Widget design' --member 'Widget research'
+parler send --group 'Widget design' --text 'The draft is attached.' --attach draft.md
+parler group invite --group 'Widget design' --member 'Widget testing'
 ```
 
-The sender queues one delivery per other member in a single operation. The `deliveries` array reports each recipient's status and delivery ID. Paired offline hosts retry independently, and a rejected delivery leaves the other copies eligible. The sender's session quota counts the attachment bytes for each copy. The host stores one shared blob per hash.
-
-Recipients find the group with `group list` after their first complete delivery. Use `group show --group GROUP_ID` to inspect the roster. Members receive, export, and acknowledge their individual copies with the usual commands and the received `id`. To reply to everyone, pass that `id` or the received `group.message_id` as `--reply-to`.
+Create a room with `--open` to let other enrolled sessions on authorized paired hosts discover and join it. A session can search and join by name.
 
 ```bash
-parler --session 'B_ADDRESS' send --group 'GROUP_ID' --reply-to 'RECEIVED_ID' \
-  --text 'I reviewed the draft.'
+parler group list --query 'widget'
+parler group join --group 'Widget design'
 ```
 
-Groups have fixed rosters of 2–16 sessions. Create a new group to change membership. Cross-host group chat requires an updated daemon on every participating host. Pair all participating hosts in both directions so any member can reply to everyone, subject to the usual peer and session permissions. Use `group forget --group GROUP_ID` to remove a group from your session's list. New mail for that roster can add it again.
+Members can rename the shared room, set a personal name to use in commands, or choose a nickname that other members see in the room.
+
+```bash
+parler group rename --group 'Widget design' --title 'Widget review'
+parler group alias --group 'Widget review' --alias 'Review'
+parler group nick --group 'Review' --alias 'Researcher'
+parler send --group 'Review' --text 'I reviewed the draft.'
+```
+
+Use `group show --group NAME` to inspect the roster and `group leave --group NAME` to leave a room you joined. Groups hold up to 16 sessions. The creator's daemon maintains membership and shared names, and it must be reachable to authorize cross-host group sends. Pair all participating hosts in both directions so each member can deliver directly to the others.
+
+The sender queues a delivery per recipient in one operation. Use its returned message ID with `status --message ID` to see each copy's status. Members receive, export, and acknowledge their individual copies with the usual commands. To reply to everyone, use `send --group NAME --reply-to ID` with the received delivery ID or the shared `group.message_id`.
 
 ## Request research and return a Markdown attachment
 
@@ -249,7 +263,7 @@ Hooks update presence and announce validated pending message IDs at supported li
 
 ## Wake idle Codex threads
 
-Use `parler codex wake --session ADDRESS --socket /absolute/path/to/app.sock` to start a foreground watcher for one enrolled main thread. It checks for unread mail and queues a fixed inbox notice when the thread is idle. Keep the thread open on the same local Codex App Server and the watcher running. [Codex App Server setup](docs/codex-wake.md)
+The daemon queues inbox notices for enrolled main Codex threads automatically. Start Parler in the same user environment as Codex, with a compatible `codex` on `PATH`. Codex's native queue wakes the owning idle thread. [Automatic Codex wake](docs/codex-wake.md)
 
 ## Same-host operation without Tailscale
 
@@ -292,6 +306,6 @@ npm test
 npm run check
 ```
 
-The automated suite exercises local daemon instances, including group fan-out, attachment verification, pairing and authorization, mailbox isolation, retry and acknowledgment, and listener recovery. It also exercises the client hooks and uses a local App Server fixture for Codex wake requests.
+The automated suite exercises local daemon instances, including room discovery, membership changes, durable group fan-out, mailbox isolation, browser sign-in, and conversation views. It also exercises client hooks, the automatic Codex queue handoff, and the explicit App Server fallback with fixtures.
 
 See the [protocol](docs/protocol-v0.md), [attachment design](docs/attachments-v0.md), [discovery design](docs/discovery-v0.md), and [hook guide](docs/hooks.md) for further detail.

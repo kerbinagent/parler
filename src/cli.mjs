@@ -3,12 +3,13 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { AppError, INTEGRATED_CLIENTS, LIMITS, MAX_RECEIVE_WAIT_SECONDS, attachmentManifest, filename, identifier } from './common.mjs';
 import { localRequest, saveBinding, resolveBinding, adminToken } from './local-client.mjs';
+import { showConsoleLogin } from './console-terminal.mjs';
 
 const valueOptions = new Set([
   'state', 'session', 'client', 'format', 'label', 'listen', 'port', 'network-mode', 'worker-interval-ms',
   'for', 'output', 'native-id', 'workspace', 'title', 'project-label', 'task-summary', 'tag', 'query',
   'client-kind', 'project', 'peer', 'to', 'kind', 'text', 'reply-to', 'conversation-id', 'ttl-seconds',
-  'attach', 'json', 'limit', 'wait-seconds', 'message', 'delivery-token', 'attachment', 'group', 'member', 'socket',
+  'attach', 'json', 'limit', 'wait-seconds', 'message', 'delivery-token', 'attachment', 'group', 'member', 'alias', 'socket',
 ]);
 const repeatOptions = new Set(['attach', 'tag', 'member']);
 const HELP = `Parler: private session messages and attachments
@@ -17,6 +18,7 @@ Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
   init [--label NAME --listen PRIVATE_IP --port PORT --network-mode private|tailscale]
   daemon [--worker-interval-ms N]
   info
+  ui
   peer export --for NODE_ID --output FILE
   peer import FILE | peer list
   session register --client ${INTEGRATED_CLIENTS.join('|')} --native-id ID
@@ -24,9 +26,13 @@ Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
   session update [--title TITLE --task-summary TEXT --project-label LABEL --tag TAG]
   session show | session close
   sessions [--query TEXT --client-kind KIND --project LABEL --peer ID --refresh]
-  group create --title TITLE --member ADDRESS [--member ADDRESS ...]
-  group list | group show --group ID | group forget --group ID
-  send (--to ADDRESS | --group ID) [--kind request|result|message|progress|error --text TEXT]
+  group create --title TITLE [--member SESSION ...] [--open]
+  group list [--query TEXT --refresh] | group show --group NAME
+  group invite --group NAME --member SESSION [--member SESSION ...]
+  group join --group NAME | group leave --group NAME
+  group rename --group NAME --title TITLE
+  group alias --group NAME --alias LABEL | group nick --group NAME --alias LABEL
+  send (--to ADDRESS | --group NAME) [--kind request|result|message|progress|error --text TEXT]
        [--attach FILE ... --reply-to ID --conversation-id ID --ttl-seconds N]
        [--json FILE|-] (without --text or --json, read JSON stdin)
   receive [--limit N --wait-seconds N]
@@ -37,7 +43,8 @@ Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
   attachments export --message ID --attachment ID --output FILE
   codex wake --session ADDRESS|NATIVE_ID --socket ABSOLUTE_PATH
 
-Root options can appear anywhere. Output is JSON; credentials are never printed.
+Root options can appear anywhere. Group selectors accept a title, personal alias, or ID.
+The browser sign-in link is displayed on the interactive terminal.
 Exports create files exclusively inside the registered session workspace.
 `;
 
@@ -50,7 +57,7 @@ export function parseArgs(args) {
     if (!argument.startsWith('--')) { positionals.push(argument); continue; }
     const equals = argument.indexOf('=');
     const key = argument.slice(2, equals < 0 ? undefined : equals);
-    if (key === 'help' || key === 'refresh') {
+    if (key === 'help' || key === 'refresh' || key === 'open') {
       if (equals >= 0) throw new AppError('INVALID_INPUT', `--${key} takes no value`);
       options[key] = true; continue;
     }
@@ -196,13 +203,23 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
         one();
         const { startDaemon } = await import('./daemon.mjs');
         const daemon = await startDaemon({ stateDir, workerIntervalMs: integer(o['worker-interval-ms'], 'worker interval', { min: 10, max: 3600000 }) });
-        print({ status: 'listening', socket_path: daemon.socketPath, network_address: daemon.networkAddress, network_status: daemon.info.network_status });
+        print({ status: 'listening', socket_path: daemon.socketPath, network_address: daemon.networkAddress, network_status: daemon.info.network_status, ui_url: daemon.uiUrl });
         let stopping = false;
         const stop = async () => { if (stopping) return; stopping = true; await daemon.close(); };
         process.once('SIGINT', stop); process.once('SIGTERM', stop);
+        if (stdout.isTTY) showConsoleLogin(daemon.uiUrl, daemon.issueUiToken(), stdout);
         return 0;
       }
       case 'info': one(); result = await admin('GET', '/local/info'); break;
+      case 'ui': {
+        one();
+        if (stdout.isTTY) {
+          const { url, token } = await admin('POST', '/local/ui/token', {});
+          if (showConsoleLogin(url, token, stdout)) return 0;
+        }
+        result = { ui_url: (await admin('GET', '/local/info')).ui_url };
+        break;
+      }
       case 'peer': {
         if (subcommand === 'list' && p.length === 2) result = await admin('GET', '/local/peers');
         else if (subcommand === 'import' && p.length === 3) result = await admin('POST', '/local/peers/import', await inputJson(p[2], stdin));
@@ -236,13 +253,25 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
       case 'group': {
         if (p.length !== 2) throw new AppError('INVALID_INPUT', 'Unexpected group command argument');
         if (subcommand === 'create') {
-          result = await request('POST', '/local/groups', { title: required(o, 'title'), members: o.member ?? [] });
+          result = await request('POST', '/local/groups', { title: required(o, 'title'), members: o.member ?? [], open: !!o.open });
         } else if (subcommand === 'list') {
-          result = await request('GET', '/local/groups', undefined, { maxResponseBytes: 2 * LIMITS.snapshotBytes });
-        } else if (subcommand === 'show' || subcommand === 'forget') {
-          const group = identifier(required(o, 'group'), 'group ID');
-          result = await request(subcommand === 'show' ? 'GET' : 'DELETE', `/local/groups/${group}`);
-        } else throw new AppError('INVALID_INPUT', 'Use group create, group list, group show, or group forget');
+          const query = new URLSearchParams({ query: o.query ?? '', ...(o.refresh ? { refresh: '1' } : {}) });
+          result = await request('GET', `/local/groups?${query}`, undefined, { maxResponseBytes: 4 * LIMITS.snapshotBytes });
+        } else if (subcommand === 'show') {
+          const query = new URLSearchParams({ name: required(o, 'group') });
+          result = await request('GET', `/local/groups/resolve?${query}`);
+        } else if (subcommand === 'forget') {
+          result = await request('DELETE', `/local/groups/${identifier(required(o, 'group'), 'group ID')}`);
+        } else if (['invite', 'join', 'leave', 'rename', 'alias', 'nick'].includes(subcommand)) {
+          const body = { group: required(o, 'group'), action: subcommand };
+          if (subcommand === 'invite') body.members = required(o, 'member');
+          if (subcommand === 'rename') body.title = required(o, 'title');
+          if (subcommand === 'alias' || subcommand === 'nick') {
+            if (o.alias === undefined) throw new AppError('INVALID_INPUT', '--alias is required');
+            body.alias = o.alias;
+          }
+          result = await request('POST', '/local/groups/actions', body);
+        } else throw new AppError('INVALID_INPUT', 'Use parler --help for group commands');
         break;
       }
       case 'send': {
@@ -251,7 +280,7 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
         const envelope = o.text !== undefined ? { body: { text: o.text } } : await inputJson(o.json, stdin);
         if (o.to !== undefined) envelope.to = o.to;
         if (o.group !== undefined) envelope.group_id = o.group;
-        if ((envelope.to === undefined) === (envelope.group_id === undefined)) throw new AppError('INVALID_INPUT', 'Provide exactly one destination using --to ADDRESS, --group ID, or the JSON equivalent');
+        if ((envelope.to === undefined) === (envelope.group_id === undefined)) throw new AppError('INVALID_INPUT', 'Provide exactly one destination using --to ADDRESS, --group NAME, or the JSON equivalent');
         if (o.kind !== undefined || envelope.kind === undefined) envelope.kind = o.kind || 'message';
         for (const [key, value] of [['reply_to', o['reply-to']], ['conversation_id', o['conversation-id']], ['ttl_seconds', integer(o['ttl-seconds'], 'TTL', { min: 1, max: 604800 })]]) if (value !== undefined) envelope[key] = value;
         if (envelope.attachments?.length) throw new AppError('INVALID_INPUT', 'Use --attach FILE to upload attachment bytes; JSON manifests alone are not accepted');

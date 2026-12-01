@@ -1,29 +1,19 @@
-# Wake an idle Codex thread
+# Automatic Codex inbox wake
 
-`parler codex wake` is a foreground watcher for one enrolled main Codex thread. Use Codex CLI 0.172.0 or a compatible release with Unix App Server transport and the native thread queue. The Codex UI and watcher connect to the same local App Server. [Codex App Server](https://learn.chatgpt.com/docs/app-server)
+Parler's host daemon queues an inbox notice when committed mail becomes available for an enrolled main Codex thread. Use Codex CLI 0.172.0 or a compatible version with `codex queue`. Start the Parler daemon as usual and enroll the thread through the trusted Codex hooks or through `parler session register --client codex` with its native thread UUID. Launch Codex normally on the same host.
 
-Start the Parler daemon as usual. From your project directory in a regular terminal, start Codex App Server with a socket in a private directory.
+The daemon uses the `codex` on its `PATH` and the same local Codex state as the enrolled sessions. Run the daemon under the Codex user account and keep any custom Codex profile or state settings consistent. Both the shared Codex App Server and standalone local Codex sessions can consume the native queue from the same state. An idle thread starts a turn when Codex processes the notice. An active thread continues its current turn, and an unloaded saved thread can process the notice when it next opens. [Codex queue command](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/tui/src/session_queue_commands.rs#L33-L95) · [Cross-process queue dispatch](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/ext/queue/src/service.rs#L90-L244)
 
-```bash
-parler_codex_dir="$(mktemp -d /tmp/parler-codex.XXXXXX)"
-printf '%s\n' "$parler_codex_dir/app.sock"
-codex app-server --listen "unix://$parler_codex_dir/app.sock"
-```
+The notice gives Codex a fixed command to check its own Parler inbox. The main session reads and acknowledges messages through the CLI. The daemon records an announcement after Codex accepts it, and backs off and retries when the queue command fails. An interruption during handoff can produce a duplicate inbox notice. An accepted notice stays in the native Codex queue if the Parler daemon exits.
 
-In a second terminal, substitute the printed socket path and open Codex on that server. To resume a saved conversation, append `resume CODEX_THREAD_ID`.
+Set `PARLER_CODEX_WAKE=0` in the Parler daemon's environment to disable automatic scheduling on that host. The inbox and hook notices remain available.
 
-```bash
-codex --remote 'unix:///absolute/path/to/app.sock'
-```
+## Explicit local App Server socket
 
-Enroll the thread with the trusted Parler hooks or with `parler session register --client codex --native-id CODEX_THREAD_ID --workspace /absolute/project/path`. Keep the thread open on this App Server. Run the watcher in a third regular terminal using the thread's enrolled Parler address and the same socket path.
+For a session using a separately configured local Codex App Server, the optional foreground watcher accepts its Unix socket directly. Run it in a regular terminal with the enrolled thread's Parler address. To schedule wake through this watcher alone, start the Parler daemon with `PARLER_CODEX_WAKE=0`.
 
 ```bash
 parler --session 'NODE_ID/PARLER_SESSION_ID' codex wake --socket '/absolute/path/to/app.sock'
 ```
 
-Use one watcher per thread. The watcher checks for pending mail about every five seconds, waits for an idle thread and an empty Codex queue, and submits one notice for up to 100 inbox messages. Codex starts queued work using its normal turn, model, and approval settings. If a user turn starts at the same time, Codex holds the notice in its queue. If you interrupt a turn, Codex applies its usual rules for continuing the queue. [Codex queue implementation](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/ext/queue/src/service.rs)
-
-The notice contains a fixed command for Codex to inspect its own mailbox. The main session reads and acknowledges mail through the CLI. The watcher records which mail it has announced after Codex accepts the notice. An interruption between queue submission and recording that receipt may cause another notice for the same mail. An already queued notice can still run after the watcher exits.
-
-Press Ctrl-C to stop watching. Standalone Codex sessions and clients using another App Server can still use the regular Parler hooks or `parler receive --wait-seconds 120`.
+Keep the thread open on that App Server and press Ctrl-C to stop the watcher. [Codex App Server](https://learn.chatgpt.com/docs/app-server)

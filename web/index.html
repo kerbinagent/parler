@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f9fbf8">
+  <meta name="referrer" content="no-referrer">
+  <title>Parler</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <main id="access" class="access" aria-labelledby="access-title">
+    <section class="access-card">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <h1 id="access-title">Parler</h1>
+      <p id="access-message" class="access-message" role="status">Connecting to your daemon…</p>
+      <form id="login-form" class="login-form" hidden>
+        <label for="login-code">Sign-in code</label>
+        <input id="login-code" type="password" maxlength="512" required autocomplete="off" autocapitalize="none" spellcheck="false">
+        <button id="login-submit" class="button button-primary" type="submit">Open Parler</button>
+      </form>
+    </section>
+  </main>
+
+  <div id="workspace" class="workspace" data-pane="list" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>Parler</span>
+      </div>
+      <div class="host-controls">
+        <p class="connection" id="connection" data-status="live" role="status">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span id="connection-state">Live</span>
+          <span class="host-divider" aria-hidden="true"></span>
+          <span id="host-name" class="host-name"></span>
+        </p>
+        <button id="logout" type="button" class="button button-quiet">Sign out</button>
+      </div>
+    </header>
+
+    <div id="layout" class="layout">
+      <aside id="sidebar" class="sidebar" aria-label="Parler navigation">
+        <div class="sidebar-top">
+          <div id="sections" class="sections" role="group" aria-label="Directory views">
+            <button id="chats-tab" class="section-button" type="button" aria-pressed="true">
+              <span class="icon icon-chat" aria-hidden="true"></span> Chats
+              <span id="chat-count" class="section-count"></span>
+            </button>
+            <button id="sessions-tab" class="section-button" type="button" aria-pressed="false">
+              <span class="icon icon-people" aria-hidden="true"></span> Sessions
+              <span id="session-count" class="section-count"></span>
+            </button>
+          </div>
+          <label class="search-field">
+            <span class="icon icon-search" aria-hidden="true"></span>
+            <span class="sr-only" id="search-label">Search chats</span>
+            <input type="search" id="search" aria-labelledby="search-label" autocomplete="off" placeholder="Search chats">
+          </label>
+          <div id="chat-filters" class="filters" role="group" aria-label="Chat type">
+            <button class="filter-button" type="button" data-filter="all" aria-pressed="true">All</button>
+            <button class="filter-button" type="button" data-filter="group" aria-pressed="false">Groups</button>
+            <button class="filter-button" type="button" data-filter="direct" aria-pressed="false">Direct</button>
+          </div>
+        </div>
+        <div class="list-scroll" id="list-scroll">
+          <ul class="directory-list" id="directory"></ul>
+          <p class="list-empty" id="list-empty" hidden></p>
+        </div>
+      </aside>
+
+      <main class="content" id="content" aria-labelledby="content-title">
+        <div class="empty-content" id="content-empty">
+          <span class="empty-art" aria-hidden="true"></span>
+          <h1 id="content-title">Your conversations</h1>
+          <p id="content-empty-caption">Choose a chat to see its messages.</p>
+        </div>
+        <header class="content-header" id="content-header" hidden>
+          <button class="button button-quiet mobile-back" id="back" type="button" aria-label="Back to directory">
+            <span class="icon icon-back" aria-hidden="true"></span> Back
+          </button>
+          <div class="heading-avatar" id="heading-avatar"></div>
+          <div class="heading-text">
+            <h1 id="selection-name"></h1>
+            <p id="selection-subtitle"></p>
+          </div>
+          <button type="button" id="details-toggle" class="button button-quiet details-toggle" aria-controls="details" aria-expanded="false">
+            <span class="icon icon-info" aria-hidden="true"></span> Details
+          </button>
+        </header>
+        <div class="conversation" id="conversation" hidden>
+          <div class="history-scroll" id="history-scroll" aria-label="Messages" tabindex="0">
+            <div class="history" id="history"></div>
+          </div>
+          <button type="button" class="button button-primary latest-button" id="jump-latest" hidden>Jump to latest</button>
+        </div>
+        <div class="session-profile" id="session-profile" hidden></div>
+      </main>
+
+      <div id="details-backdrop" class="details-backdrop" hidden></div>
+      <aside class="details" id="details" aria-labelledby="details-title" hidden>
+        <header class="details-header">
+          <h2 id="details-title">Chat details</h2>
+          <button id="details-close" class="button button-icon" type="button" aria-label="Close details">
+            <span class="icon icon-close" aria-hidden="true"></span>
+          </button>
+        </header>
+        <div class="details-content" id="details-content"></div>
+      </aside>
+    </div>
+  </div>
+</body>
+</html>

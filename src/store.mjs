@@ -200,16 +200,20 @@ export class Store {
     });
   }
   safeLimit(value) { return Number.isSafeInteger(value) && value >= 0 ? value : 0; }
-  listSessions({ query = '', peer, client_kind, project, limit = 20 } = {}) {
-    cleanText(query, 'query', 512, { allowEmpty: true });
-    if (peer !== undefined) identifier(peer, 'peer id');
-    if (client_kind !== undefined && !clients.includes(client_kind)) fail('INVALID_INPUT', 'Invalid client kind');
-    if (!Number.isInteger(limit) || limit < 1 || limit > this.limits.snapshotSessions) fail('INVALID_INPUT', 'Invalid discovery limit');
+  directorySessions() {
     const records = this.listLocalSessions().map(record => ({ ...record, node_id: this.nodeId, directory_fresh: true, published_at: iso(this.now()) }));
     for (const row of this.db.prepare('SELECT record FROM snapshots').all()) {
       const snapshot = parse(row.record), fresh = this.now() - Date.parse(snapshot.published_at) <= this.timing.cacheSeconds * 1000;
       for (const record of snapshot.sessions) records.push({ ...this.publicRecord(record), node_id: snapshot.node_id, directory_fresh: fresh, published_at: snapshot.published_at, ...(!fresh && record.presence !== 'closed' ? { presence: 'stale' } : {}) });
     }
+    return records;
+  }
+  listSessions({ query = '', peer, client_kind, project, limit = 20 } = {}) {
+    cleanText(query, 'query', 512, { allowEmpty: true });
+    if (peer !== undefined) identifier(peer, 'peer id');
+    if (client_kind !== undefined && !clients.includes(client_kind)) fail('INVALID_INPUT', 'Invalid client kind');
+    if (!Number.isInteger(limit) || limit < 1 || limit > this.limits.snapshotSessions) fail('INVALID_INPUT', 'Invalid discovery limit');
+    const records = this.directorySessions();
     const normalized = query.trim().toLowerCase(), tokens = normalized.split(/\s+/).filter(Boolean);
     const matches = records.filter(record => (!peer || record.node_id === peer) && (!client_kind || record.client_kind === client_kind) && (!project || record.project_label === project)).map(record => {
       const fields = ['alias', 'title', 'task_summary', 'project_label', 'tags'];
@@ -347,7 +351,7 @@ export class Store {
       if (!reserved || reserved.session !== owner.session_id || reserved.bytes !== total * envelopes.length) fail('INVALID_RESERVATION', 'Invalid attachment reservation');
       return this.transaction(() => {
         if (this.db.prepare('SELECT count(*) AS n FROM messages').get().n + envelopes.length > this.limits.retainedMessages) fail('QUEUE_FULL', 'Retained message limit reached', 507, true);
-        if (direction === 'inbox' && first.group) this.rememberGroup(owner.session_id, first.group);
+        if (direction === 'inbox' && first.group && first.group.version !== 1) this.rememberGroup(owner.session_id, first.group);
         for (const item of stagedAttachments) this.promote(item);
         const insertMessage = this.db.prepare('INSERT INTO messages(key,id,sender,owner,direction,envelope,digest,status,expires,retain,next_attempt) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
         const insertAttachment = this.db.prepare('INSERT INTO attachments(message_key,id,hash,bytes,descriptor) VALUES (?,?,?,?,?)');
@@ -523,6 +527,15 @@ export class Store {
       AND status='persisted_remote' AND wake_notified=0 AND expires>? AND (lease IS NULL OR lease<=?)
       ORDER BY rowid LIMIT 100`).all(owner, now, now);
     return { wake_ids: rows.map(row => row.digest) };
+  }
+  listCodexWakeSessions() {
+    const now = this.now();
+    return this.db.prepare(`SELECT s.id AS session_id FROM sessions s
+      WHERE s.client='codex' AND json_extract(s.record,'$.coordinator_role')='main'
+        AND json_extract(s.record,'$.presence')<>'closed'
+        AND EXISTS (SELECT 1 FROM messages m WHERE m.owner=s.id AND m.direction='inbox'
+          AND m.status='persisted_remote' AND m.wake_notified=0 AND m.expires>? AND (m.lease IS NULL OR m.lease<=?))
+      ORDER BY s.id`).all(now, now);
   }
   markWakeIds(owner, ids) {
     if (!Array.isArray(ids) || ids.length > 100 || ids.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id))) {

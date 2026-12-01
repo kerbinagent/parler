@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { resolve } from 'node:path';
 import { startDaemon } from '../src/daemon.mjs';
+import { showConsoleLogin } from '../src/console-terminal.mjs';
 
 const argv = process.argv.slice(2);
 let stateDir = process.env.PARLER_STATE ?? '.parler';
@@ -15,9 +16,10 @@ for (let i = 0; i < argv.length; i++) {
 }
 try {
   const daemon = await startDaemon({ stateDir: resolve(stateDir), workerIntervalMs });
-  console.log(JSON.stringify({ event: 'ready', node_id: daemon.info.node_id, endpoint: daemon.info.endpoint, socket: daemon.socketPath, network_status: daemon.info.network_status }));
+  console.log(JSON.stringify({ event: 'ready', node_id: daemon.info.node_id, endpoint: daemon.info.endpoint, socket: daemon.socketPath, network_status: daemon.info.network_status, ui_url: daemon.uiUrl }));
   const shutdown = async () => { await daemon.close(); process.exit(0); };
   process.once('SIGINT', shutdown); process.once('SIGTERM', shutdown);
+  if (process.stdout.isTTY) showConsoleLogin(daemon.uiUrl, daemon.issueUiToken());
 } catch (error) {
   console.error(`${error.code ?? 'ERROR'}: ${error.message}`);
   process.exitCode = 1;
