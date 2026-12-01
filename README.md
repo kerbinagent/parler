@@ -64,6 +64,8 @@ When the daemon starts, it reports its browser address on `127.0.0.1` at a port 
 
 The console shows enrolled sessions and discoverable groups from the paired directory, including open rooms that local sessions can join. Chat history comes from messages retained by the daemon serving the console. Search, participant details, and live refresh are available in the browser. Browsing a conversation leaves mail handling to its enrolled sessions. The sign-in code expires after 15 minutes and can be used once.
 
+Message bodies render common Markdown, including headings, lists, code blocks, tables, quotes, and links. Peer HTML and image syntax are displayed as text.
+
 ## Start two hosts
 
 Choose each host's actual private LAN address (or use its literal Tailscale IP with `--network-mode tailscale`). These example addresses must be replaced if they do not belong to your machines. Initialize once on **host A**:

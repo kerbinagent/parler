@@ -473,6 +473,253 @@ function sizeLabel(bytes) {
   return (bytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' MB';
 }
 
+const markdownFence = /^ {0,3}(\x60{3,}|~{3,})(.*)$/;
+const markdownHeading = /^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)/;
+const markdownQuote = /^ {0,3}>[ \t]?/;
+const markdownRule = /^ {0,3}(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,}|_(?:[ \t]*_){2,})[ \t]*$/;
+const markdownUnderline = /^ {0,3}(=+|-+)[ \t]*$/;
+const markdownItem = /^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/;
+const markdownIndent = /^(?: {4}|\t)/;
+const markdownLink = /!?\[([^[\]\n]+)\]\((<[^<>\n]+>|[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*\)/y;
+const markdownInline = /\\[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]|\x60+|\*+|_+|~{2,}|!?\[|<https?:\/\/[^\s<>]+>/gi;
+const markdownDepthLimit = 12;
+
+function markdownUrl(target) {
+  try {
+    const url = new URL(target);
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+  } catch { /* Keep invalid or relative targets in the text. */ }
+}
+
+function closingEmphasis(text, marker, start) {
+  let index = text.indexOf(marker, start);
+  while (index !== -1) {
+    let end = index + marker.length;
+    while (text[end] === marker[0]) end++;
+    const preceding = text[index - 1];
+    if (index > start && /\S/u.test(preceding) && preceding !== '\\') return end - marker.length;
+    index = text.indexOf(marker, end);
+  }
+  return -1;
+}
+
+function appendMarkdownInline(parent, text, depth = 0, links = true) {
+  if (depth >= markdownDepthLimit) { parent.append(text); return; }
+  const exhaustedMarkers = new Set();
+  let cursor = 0;
+  for (const match of text.matchAll(markdownInline)) {
+    const start = match.index;
+    if (start < cursor) continue;
+    const token = match[0];
+    const after = start + token.length;
+    let end = after;
+    let element;
+    if (token[0] === '\\') element = token[1];
+    else if (token[0] === '\x60') {
+      const ticks = /\x60+/g;
+      ticks.lastIndex = after;
+      for (let close; (close = ticks.exec(text));) {
+        if (close[0] !== token) continue;
+        let code = text.slice(after, close.index).replaceAll('\n', ' ');
+        if (code.startsWith(' ') && code.endsWith(' ') && /\S/u.test(code)) code = code.slice(1, -1);
+        element = node('code', '', code);
+        end = ticks.lastIndex;
+        break;
+      }
+    } else if (token === '[' || token === '![' || token[0] === '<') {
+      let label, target;
+      if (token[0] === '<') label = target = token.slice(1, -1);
+      else {
+        markdownLink.lastIndex = start;
+        const link = markdownLink.exec(text);
+        if (link) {
+          label = link[1];
+          target = link[2].replace(/^<|>$/g, '');
+          end = markdownLink.lastIndex;
+        }
+      }
+      const href = links && token !== '![' && target && markdownUrl(target);
+      if (href) {
+        element = node('a');
+        element.href = href;
+        element.target = '_blank';
+        element.rel = 'noopener noreferrer';
+        appendMarkdownInline(element, label, depth + 1, false);
+      } else if (target) {
+        // Leave unsafe targets and image syntax visible without loading them.
+        element = text.slice(start, end);
+      }
+    } else if (token.length <= 3 && (token[0] !== '~' || token === '~~') &&
+               !exhaustedMarkers.has(token) && /^\S/u.test(text.slice(after, after + 1))) {
+      const withinWord = token[0] === '_' && /[\p{L}\p{N}]/u.test(text[start - 1] ?? '');
+      if (withinWord) continue;
+      const close = closingEmphasis(text, token, after);
+      if (close === -1) exhaustedMarkers.add(token);
+      if (close !== -1) {
+        const tag = token === '~~' ? 'del' : token.length === 1 ? 'em' : 'strong';
+        element = node(tag);
+        const content = token.length === 3 ? node('em') : element;
+        if (content !== element) element.append(content);
+        appendMarkdownInline(content, text.slice(after, close), depth + 1, links);
+        end = close + token.length;
+      }
+    }
+    if (element === undefined) continue;
+    parent.append(text.slice(cursor, start), element);
+    cursor = end;
+  }
+  if (cursor < text.length) parent.append(text.slice(cursor));
+}
+
+function tableCells(line) {
+  const cells = line?.trim().split(/(?<!\\)\|/);
+  if (!cells || cells.length < 2) return [];
+  if (cells[0] === '') cells.shift();
+  if (cells.at(-1) === '') cells.pop();
+  return cells.map(cell => cell.trim());
+}
+
+function appendMarkdownTable(parent, lines, index) {
+  const headings = tableCells(lines[index]);
+  const alignment = tableCells(lines[index + 1]);
+  if (!headings.length || alignment.length !== headings.length || alignment.some(cell => !/^:?-{3,}:?$/.test(cell))) return index;
+
+  const wrapper = node('div', 'markdown-table');
+  const table = node('table');
+  const head = node('thead');
+  const body = node('tbody');
+  const row = (values, header) => {
+    const result = node('tr');
+    for (const [column, marker] of alignment.entries()) {
+      const cell = node(header ? 'th' : 'td');
+      if (header) cell.scope = 'col';
+      if (marker.endsWith(':')) cell.dataset.align = marker.startsWith(':') ? 'center' : 'right';
+      appendMarkdownInline(cell, values[column] ?? '');
+      result.append(cell);
+    }
+    return result;
+  };
+  head.append(row(headings, true));
+  index += 2;
+  for (let cells; (cells = tableCells(lines[index])).length; index++) body.append(row(cells, false));
+  table.append(head, body);
+  wrapper.append(table);
+  parent.append(wrapper);
+  return index;
+}
+
+function appendMarkdownList(parent, lines, index, first, depth) {
+  const ordered = /^\d/.test(first[2]);
+  const list = node(ordered ? 'ol' : 'ul');
+  if (ordered) list.start = Number.parseInt(first[2], 10);
+  while (index < lines.length) {
+    const marker = markdownItem.exec(lines[index]);
+    if (!marker || marker[1] !== first[1] || /^\d/.test(marker[2]) !== ordered || markdownRule.test(lines[index])) break;
+
+    const indent = ' '.repeat(marker[1].length + marker[2].length + marker[3].length);
+    const contents = [marker[4]];
+    index++;
+    while (index < lines.length) {
+      const line = lines[index];
+      if (!line.trim()) {
+        if (!lines[index + 1]?.startsWith(indent)) break;
+        contents.push('');
+      } else if (line.startsWith(indent)) contents.push(line.slice(indent.length));
+      else break;
+      index++;
+    }
+    while (index < lines.length && !lines[index].trim()) index++;
+
+    const item = node('li');
+    const task = /^\[([ xX])\][ \t]+(.*)$/.exec(contents[0]);
+    if (task) {
+      contents[0] = task[2];
+      item.dataset.task = 'true';
+    }
+    appendMarkdownBlocks(item, contents, depth + 1);
+    if (task) {
+      const checkbox = node('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = task[1] !== ' ';
+      checkbox.disabled = true;
+      checkbox.setAttribute('aria-label', checkbox.checked ? 'Completed task' : 'Incomplete task');
+      (item.firstElementChild ?? item).prepend(checkbox);
+    }
+    list.append(item);
+  }
+  parent.append(list);
+  return index;
+}
+
+function appendMarkdownBlocks(parent, lines, depth = 0) {
+  if (depth >= markdownDepthLimit) { parent.append(node('p', '', lines.join('\n'))); return; }
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    if (!line.trim()) { index++; continue; }
+
+    const fence = markdownFence.exec(line);
+    if (fence) {
+      const delimiter = fence[1];
+      const close = new RegExp('^ {0,3}' + delimiter[0] + '{' + delimiter.length + ',}[ \\t]*$');
+      const contents = [];
+      const pre = node('pre');
+      const language = fence[2].trim().split(/\s/u, 1)[0];
+      if (/^[a-z0-9_+-]{1,32}$/i.test(language)) pre.dataset.language = language;
+      while (++index < lines.length && !close.test(lines[index])) contents.push(lines[index]);
+      pre.append(node('code', '', contents.join('\n')));
+      parent.append(pre);
+      index++;
+      continue;
+    }
+
+    const heading = markdownHeading.exec(line);
+    if (heading) {
+      const element = node('h' + heading[1].length);
+      appendMarkdownInline(element, (heading[2] ?? '').replace(/[ \t]+#+[ \t]*$/, '').trim());
+      parent.append(element);
+      index++;
+      continue;
+    }
+    if (markdownRule.test(line)) { parent.append(node('hr')); index++; continue; }
+    if (markdownQuote.test(line)) {
+      const contents = [];
+      while (markdownQuote.test(lines[index] ?? '')) contents.push(lines[index++].replace(markdownQuote, ''));
+      const quote = node('blockquote');
+      appendMarkdownBlocks(quote, contents, depth + 1);
+      parent.append(quote);
+      continue;
+    }
+    if (markdownIndent.test(line)) {
+      const contents = [];
+      while (markdownIndent.test(lines[index] ?? '')) contents.push(lines[index++].replace(markdownIndent, ''));
+      const pre = node('pre');
+      pre.append(node('code', '', contents.join('\n')));
+      parent.append(pre);
+      continue;
+    }
+    const item = markdownItem.exec(line);
+    if (item) { index = appendMarkdownList(parent, lines, index, item, depth); continue; }
+    const tableEnd = appendMarkdownTable(parent, lines, index);
+    if (tableEnd !== index) { index = tableEnd; continue; }
+
+    const paragraph = [lines[index++]];
+    while (lines[index]?.trim() && ![markdownFence, markdownHeading, markdownRule, markdownUnderline, markdownQuote, markdownItem]
+      .some(pattern => pattern.test(lines[index]))) paragraph.push(lines[index++]);
+    const underline = markdownUnderline.exec(lines[index] ?? '');
+    const element = node(underline ? (underline[1][0] === '=' ? 'h1' : 'h2') : 'p');
+    appendMarkdownInline(element, paragraph.join('\n'));
+    parent.append(element);
+    if (underline) index++;
+  }
+}
+
+function renderMarkdown(text) {
+  const container = node('div', 'message-text');
+  appendMarkdownBlocks(container, text.replace(/\r\n?/g, '\n').split('\n'));
+  return container;
+}
+
 function messageRow(message, chat, continuation, localSender) {
   const authorName = nameFor(message.from, chat);
   const row = node('article', 'message-row');
@@ -490,7 +737,7 @@ function messageRow(message, chat, continuation, localSender) {
     if (kind) heading.append(node('span', 'message-kind', kind));
     bubble.append(heading);
   }
-  if (typeof message.body?.text === 'string') bubble.append(node('p', 'message-text', message.body.text));
+  if (typeof message.body?.text === 'string') bubble.append(renderMarkdown(message.body.text));
   if (message.attachments?.length) {
     const list = node('ul', 'attachments');
     list.setAttribute('aria-label', 'Attachments');
