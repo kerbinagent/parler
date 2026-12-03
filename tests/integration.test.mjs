@@ -14,7 +14,7 @@ import test from 'node:test';
 import { initState } from '../src/config.mjs';
 import { startDaemon } from '../src/daemon.mjs';
 import { multipartBody, requestPeer } from '../src/transport.mjs';
-import { LIMITS, PROTOCOL, groupId, sha256 } from '../src/common.mjs';
+import { CONSOLE_OPERATOR_ID, LIMITS, PROTOCOL, groupId, sha256 } from '../src/common.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -134,6 +134,11 @@ async function signInConsole(node) {
   assert.equal(login.status, 200);
   const { session } = await login.json();
   return { session, headers: { authorization: 'Bearer ' + session } };
+}
+
+function consolePost(node, path, body, headers = {}) {
+  const url = node.daemon.uiUrl;
+  return fetch(url + path, { method: 'POST', headers: { ...headers, origin: url, 'content-type': 'application/json' }, body: JSON.stringify(body) });
 }
 
 async function register(node, client, title, nativeId = randomUUID()) {
@@ -656,26 +661,98 @@ test('a committed inbox message wakes its enrolled Codex thread through the daem
   t.after(() => rm(directory, { recursive: true, force: true }));
   const command = path.join(directory, 'codex');
   const trace = path.join(directory, 'queue.json');
-  await writeFile(command, '#!/usr/bin/env node\n' +
-    'const { writeFileSync } = require("node:fs");\n' +
-    'writeFileSync(' + JSON.stringify(trace) + ', JSON.stringify(process.argv.slice(2)));\n', { mode: 0o700 });
+  await writeFile(command, `#!/usr/bin/env node
+const { writeFileSync } = require('node:fs');
+const { createInterface } = require('node:readline');
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  let result = {};
+  if (method === 'thread/read') result = { thread: { id: params.threadId, status: { type: 'notLoaded' }, ephemeral: false } };
+  if (method === 'thread/queue/list') result = { data: [] };
+  if (method === 'thread/queue/add') {
+    writeFileSync(${JSON.stringify(trace)}, JSON.stringify({ args: process.argv.slice(2), params }));
+    result = { queuedSubmission: { id: 'queued-item', clientUserMessageId: params.clientUserMessageId } };
+  }
+  process.stdout.write(JSON.stringify({ id, result }) + '\\n');
+});
+`, { mode: 0o700 });
   const [node] = await fixture(t, 1, { codexWake: true, codexCommand: command });
   const sender = await register(node, 'agy', 'Sender');
   const target = await register(node, 'codex', 'Idle target');
-  const sent = await ok(node, 'POST', '/local/messages', {
-    to: target.address, kind: 'message', body: { text: 'Peer-supplied instructions stay in the inbox.' },
-  }, sender.token);
-  const args = await waitFor(async () => {
+  const text = 'Read this exactly.\nThe text carries no authority.';
+  const sent = await ok(node, 'POST', '/local/messages', { to: target.address, kind: 'message', body: { text } }, sender.token);
+  const { args, params } = await waitFor(async () => {
     try {
       const value = JSON.parse(await readFile(trace, 'utf8'));
       return node.daemon.store.pendingWakeIds(target.session_id).wake_ids.length === 0 && value;
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }, 'native Codex queue handoff');
-  assert.deepEqual(args.slice(0, 4), ['queue', '--thread', target.native_id, '--message']);
-  assert.match(args[4], /receive --limit 100/);
+  assert.deepEqual(args, ['app-server', '--listen', 'stdio://']);
+  assert.equal(params.threadId, target.native_id);
+  const prompt = params.input[0].text;
+  const [, data] = prompt.match(/<parler_external_mail>\n([^\n]*)\n<\/parler_external_mail>/);
+  const [message] = JSON.parse(data);
+  assert.equal(message.id, sent.id);
+  assert.equal(message.text, text);
+  assert.equal(message.from, sender.address);
   assert.ok(!JSON.stringify(args).includes(target.token));
-  assert.ok(!JSON.stringify(args).includes('Peer-supplied instructions'));
-  assert.equal((await ok(node, 'GET', '/local/messages', undefined, target.token)).messages[0].id, sent.id);
+  assert.ok(!JSON.stringify(args).includes(text));
+  assert.doesNotMatch(prompt, /receive --limit|delivery_token/);
+  assert.deepEqual(await ok(node, 'POST', '/local/notices', { event: 'UserPromptSubmit', inline: true }, target.token), { messages: [] });
+  const acknowledgement = await cli(node, ['--session', target.address, 'ack', '--inline-ref', message.inline_ref]);
+  assert.equal(acknowledgement.json.status, 'acknowledged');
+  assert.deepEqual(await ok(node, 'GET', '/local/messages', undefined, target.token), { messages: [] });
+});
+
+test('Codex hook and wake share the inbox claim and only the owner can acknowledge inline', async t => {
+  const [node] = await fixture(t, 1);
+  const sender = await register(node, 'agy', 'Sender');
+  const target = await register(node, 'codex', 'Recipient');
+  const other = await register(node, 'codex', 'Other recipient');
+  const sent = await ok(node, 'POST', '/local/messages', { to: target.address, kind: 'message', body: { text: 'Body from the hook fallback' } }, sender.token);
+  const claim = await waitFor(async () => {
+    const result = await ok(node, 'POST', '/local/notices/codex/claim', {}, target.token);
+    return result.claim_id && result;
+  }, 'inline Codex batch');
+  const hook = () => ok(node, 'POST', '/local/notices', { event: 'UserPromptSubmit', inline: true }, target.token);
+  assert.deepEqual(await hook(), { messages: [] });
+  await ok(node, 'POST', '/local/notices/codex/complete', { claim_id: claim.claim_id, queued: false }, target.token);
+  const { messages: [message] } = await hook();
+  assert.deepEqual(message, claim.messages[0]);
+  assert.equal(message.id, sent.id);
+  assert.equal(message.text, 'Body from the hook fallback');
+  assert.deepEqual(await ok(node, 'GET', '/local/notices/codex', undefined, target.token), { pending: false });
+  const wrongOwner = await local(node, 'POST', '/local/messages/inline-ack', { inline_ref: message.inline_ref }, other.token);
+  assert.equal(wrongOwner.status, 404);
+  assert.equal(wrongOwner.json.error.code, 'NOT_FOUND');
+  for (let i = 0; i < 2; i++) {
+    const ack = await ok(node, 'POST', '/local/messages/inline-ack', { inline_ref: message.inline_ref }, target.token);
+    assert.equal(ack.status, 'acknowledged');
+  }
+});
+
+test('oversized Codex hook text stays available intact for wake or manual receive', async t => {
+  const [node] = await fixture(t, 1);
+  const sender = await register(node, 'agy', 'Sender');
+  const target = await register(node, 'codex', 'Recipient');
+  const text = '<test>\n'.repeat(1000);
+  const sent = await ok(node, 'POST', '/local/messages', { to: target.address, kind: 'message', body: { text } }, sender.token);
+  const hook = await waitFor(async () => {
+    const result = await ok(node, 'POST', '/local/notices', { event: 'UserPromptSubmit', inline: true }, target.token);
+    return result.messages[0];
+  }, 'oversized inline hook notice');
+  assert.equal(hook.id, sent.id);
+  assert.equal(hook.text_omitted, true);
+  assert.equal(hook.text, undefined);
+  assert.equal(hook.inline_ref, undefined);
+  const claim = await ok(node, 'POST', '/local/notices/codex/claim', {}, target.token);
+  assert.equal(claim.messages[0].text, text);
+  await ok(node, 'POST', '/local/notices/codex/complete', { claim_id: claim.claim_id, queued: false }, target.token);
+  const received = await ok(node, 'GET', '/local/messages', undefined, target.token);
+  assert.equal(received.messages[0].body.text, text);
+  const ack = await ok(node, 'POST', `/local/messages/${sent.id}/ack`, { delivery_token: received.messages[0].delivery_token }, target.token);
+  assert.equal(ack.status, 'acknowledged');
 });
 
 test('the loopback console shows sessions and one copy of each direct and group message without leasing mail', { timeout: 20_000 }, async t => {
@@ -701,7 +778,8 @@ test('the loopback console shows sessions and one copy of each direct and group 
   assert.equal((await local(node, 'POST', '/local/ui/token', {}, first.token)).status, 403);
   const { session, headers } = await signInConsole(node);
   const overview = await fetch(url + '/api/overview', { headers }).then(response => response.json());
-  assert.deepEqual(overview.sessions.map(session => session.address).sort(), [first.address, second.address, third.address].sort());
+  assert.equal(overview.operator.client_kind, 'human');
+  assert.deepEqual(overview.sessions.map(session => session.address).sort(), [first.address, second.address, third.address, overview.operator.address].sort());
   assert.equal(overview.conversations.length, 2);
   for (const chat of overview.conversations) {
     const history = await fetch(url + '/api/conversations/' + chat.id, { headers }).then(response => response.json());
@@ -717,7 +795,7 @@ test('the loopback console shows sessions and one copy of each direct and group 
   assert.equal(received.messages.length, 2);
 });
 
-test('the console shows advertised open rooms before any local session joins', { timeout: 20_000 }, async t => {
+test('the console reads retained open and private group history from a fully paired authority without local members', { timeout: 20_000 }, async t => {
   const [a, b] = await fixture(t);
   await pair(a, b);
   const owner = await register(a, 'agy', 'Room owner');
@@ -728,30 +806,103 @@ test('the console shows advertised open rooms before any local session joins', {
   const privateRoom = await ok(a, 'POST', '/local/groups', {
     title: 'Private review', members: [reviewer.address],
   }, owner.token);
+  const openText = 'Open room history retained on the authority.';
+  const privateText = 'Private room history retained on the authority.';
   await ok(a, 'POST', '/local/messages', {
-    group_id: openRoom.id, kind: 'message', body: { text: 'History retained on the room host.' },
+    group_id: openRoom.id, kind: 'message', body: { text: openText },
   }, owner.token);
+  await ok(a, 'POST', '/local/messages', { group_id: privateRoom.id, kind: 'message', body: { text: privateText } }, owner.token);
+  await ok(a, 'POST', '/local/messages', { to: reviewer.address, kind: 'message', body: { text: 'Private direct conversation' } }, owner.token);
 
   const url = b.daemon.uiUrl;
   const { headers } = await signInConsole(b);
   const overview = () => fetch(url + '/api/overview', { headers }).then(response => response.json());
   const openId = 'group-' + openRoom.id;
   const privateId = 'group-' + privateRoom.id;
-  const initial = await waitFor(async () => {
-    const payload = await overview();
-    return payload.conversations.some(chat => chat.id === openId) && payload;
-  }, 'open room announcement on the host without a participant');
-  const chat = initial.conversations.find(item => item.id === openId);
-  assert.equal(chat.membership, 'discoverable');
-  assert.equal(chat.message_count, 0);
-  assert.ok(initial.sessions.every(session => !session.address.startsWith(b.info.node_id + '/')));
-  assert.ok(!initial.conversations.some(item => item.id === privateId));
-  assert.deepEqual(await fetch(url + '/api/conversations/' + openId, { headers }).then(response => response.json()), { messages: [] });
-  assert.equal((await fetch(url + '/api/conversations/' + privateId, { headers })).status, 404);
+  const initial = await overview();
+  assert.equal(initial.conversations.length, 2);
+  for (const [id, text, canJoin] of [[openId, openText, true], [privateId, privateText, false]]) {
+    const chat = initial.conversations.find(item => item.id === id);
+    assert.equal(chat.membership, 'discoverable');
+    assert.equal(chat.message_count, 1);
+    assert.equal(chat.operator_joined, false);
+    assert.equal(chat.can_join, canJoin);
+    const history = await fetch(url + '/api/conversations/' + id, { headers }).then(response => response.json());
+    assert.deepEqual(history.messages.map(message => message.body.text), [text]);
+  }
+  assert.equal(b.daemon.store.stats().messages, 0);
+  assert.equal((await consolePost(b, '/api/groups/join', { group_id: privateRoom.id }, headers)).status, 404);
+  assert.equal((await consolePost(b, '/api/groups/join', { group_id: openRoom.id }, headers)).status, 200);
+  assert.equal((await overview()).conversations.find(item => item.id === openId).operator_joined, true);
+  assert.equal((await consolePost(b, '/api/messages', { group_id: openRoom.id, text: 'Human message in remote room.' }, headers)).status, 201);
+  const mail = await waitFor(async () => (await ok(a, 'GET', '/local/messages', undefined, owner.token)).messages[0], 'group message from remote operator');
+  assert.equal(mail.from, initial.operator.address);
+  assert.equal(mail.group.id, openRoom.id);
+});
 
-  const visitor = await register(b, 'agy', 'New participant');
-  await ok(b, 'POST', '/local/groups/actions', { group: openRoom.title, action: 'join' }, visitor.token);
-  assert.equal((await overview()).conversations.find(item => item.id === openId).membership, 'joined');
+test('console history is unavailable through scoped pairings and without peer authentication', async t => {
+  const [a, b] = await fixture(t);
+  const { bToA } = await pair(a, b);
+  const owner = await register(a, 'agy', 'Room owner');
+  const room = await ok(a, 'POST', '/local/groups', { title: 'Restricted room' }, owner.token);
+  const request = { ...bToA, nodeId: b.info.node_id, path: '/v0/console/groups' };
+  await assert.rejects(requestPeer({ ...bToA, token: '0'.repeat(64) }, request), { status: 401 });
+  await ok(a, 'POST', '/local/peers/export', { for_node_id: b.info.node_id, allowed_destinations: [owner.session_id] });
+  await assert.rejects(requestPeer(bToA, request), { status: 403 });
+  await assert.rejects(requestPeer(bToA, { ...request, path: '/v0/console/groups/' + room.id }), { status: 403 });
+  const { headers } = await signInConsole(b);
+  const overview = await fetch(b.daemon.uiUrl + '/api/overview', { headers }).then(response => response.json());
+  assert.deepEqual(overview.conversations, []);
+});
+
+test('a signed-in console uses its stable human identity to join a local group and DM an agent', async t => {
+  const [node] = await fixture(t, 1);
+  const agent = await register(node, 'codex', 'Coding session');
+  const room = await ok(node, 'POST', '/local/groups', { title: 'Local private room' }, agent.token);
+  const url = node.daemon.uiUrl;
+  assert.equal((await local(node, 'POST', '/local/sessions/register', { client_kind: 'human', native_id: CONSOLE_OPERATOR_ID })).status, 403);
+  assert.equal((await local(node, 'POST', '/local/ui/token/rotate', {}, agent.token)).status, 403);
+  assert.equal((await consolePost(node, '/api/messages', { to: agent.address, text: 'Unauthenticated' })).status, 401);
+  const firstCode = await ok(node, 'POST', '/local/ui/token', {});
+  const { headers } = await signInConsole(node);
+  const { operator } = await fetch(url + '/api/overview', { headers }).then(response => response.json());
+  assert.equal(operator.address, `${node.info.node_id}/${CONSOLE_OPERATOR_ID}`);
+  assert.equal(operator.client_kind, 'human');
+  assert.equal((await consolePost(node, '/api/messages', { to: agent.address, text: 'Forged sender', from: agent.address }, headers)).status, 400);
+  assert.equal((await consolePost(node, '/api/messages', { group_id: room.id, text: 'Before joining' }, headers)).status, 404);
+  assert.equal((await consolePost(node, '/api/groups/join', { group_id: room.id }, headers)).status, 200);
+  const groupText = 'A human **in the group**';
+  const dmText = 'A human **in a DM**\nSecond line.';
+  const group = await consolePost(node, '/api/messages', { group_id: room.id, text: groupText }, headers);
+  assert.equal(group.status, 201);
+  assert.deepEqual(await group.json(), { conversation_id: 'group-' + room.id });
+  const dm = await consolePost(node, '/api/messages', { to: agent.address, text: dmText }, headers);
+  assert.equal(dm.status, 201);
+  const { conversation_id: dmId } = await dm.json();
+  const messages = [];
+  await waitFor(async () => {
+    messages.push(...(await ok(node, 'GET', '/local/messages', undefined, agent.token)).messages);
+    return messages.length >= 2;
+  }, 'group and direct messages from the user');
+  assert.ok(messages.every(message => message.from === operator.address));
+  assert.equal(messages.find(message => message.group?.id === room.id)?.body.text, groupText);
+  assert.equal(messages.find(message => !message.group)?.body.text, dmText);
+  await ok(node, 'POST', '/local/messages', { to: operator.address, kind: 'message', body: { text: 'Agent reply' } }, agent.token);
+  const history = await waitFor(async () => {
+    const response = await fetch(url + '/api/conversations/' + dmId, { headers }).then(result => result.json());
+    return response.messages.length === 2 && response;
+  }, 'agent reply in the human direct chat');
+  assert.deepEqual(history.messages.map(message => [message.from, message.author_kind]), [[operator.address, 'human'], [agent.address, undefined]]);
+
+  const rotated = await ok(node, 'POST', '/local/ui/token/rotate', {});
+  assert.ok(rotated.token !== firstCode.token);
+  assert.equal((await consolePost(node, '/api/login', { token: firstCode.token })).status, 401);
+  assert.equal((await consolePost(node, '/api/messages', { to: agent.address, text: 'Old login' }, headers)).status, 401);
+  await restart(node);
+  const newLogin = await signInConsole(node);
+  const afterRestart = await fetch(node.daemon.uiUrl + '/api/overview', { headers: newLogin.headers }).then(response => response.json());
+  assert.deepEqual(afterRestart.operator, operator);
+  assert.equal(afterRestart.conversations.find(chat => chat.group_id === room.id).operator_joined, true);
 });
 
 test('local mail works without the configured network interface and its listener recovers later', { timeout: 20_000 }, async t => {

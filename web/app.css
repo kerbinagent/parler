@@ -20,10 +20,10 @@
 [hidden] { display: none !important; }
 html, body { width: 100%; min-height: 100%; margin: 0; }
 body { min-width: 280px; }
-button, input { font: inherit; }
+button, input, textarea { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .65; }
-button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
+button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
   outline: 2px solid #43826a;
   outline-offset: 3px;
 }
@@ -102,6 +102,7 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .icon-back::after { top: 8px; left: 3px; right: 2px; height: 1.5px; background: currentColor; }
 .icon-file::before { inset: 1px 3px; border: 1.5px solid currentColor; border-radius: 3px; }
 .icon-file::after { width: 6px; left: 6px; top: 7px; height: 1px; background: currentColor; box-shadow: 0 3px 0 currentColor; }
+.icon-send::before { inset: 1px 0 0; background: currentColor; clip-path: polygon(0 38%, 100% 0, 75% 100%, 48% 66%, 81% 20%, 38% 56%); }
 
 .access {
   display: grid;
@@ -139,6 +140,8 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
   background: #fff;
 }
 .login-form .button { margin-top: 5px; min-height: 44px; }
+.login-hint { margin: 4px 0 0; color: var(--muted); font-size: .83rem; line-height: 1.5; }
+.login-hint code { color: var(--accent-dark); font-size: .91em; white-space: nowrap; }
 
 .workspace { display: grid; height: 100vh; height: 100dvh; grid-template-rows: var(--topbar-height) minmax(0, 1fr); }
 .topbar {
@@ -283,6 +286,7 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 }
 .history-scroll { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .history { display: flex; width: min(100%, 900px); min-height: 100%; flex-direction: column; gap: 13px; margin-inline: auto; padding: 24px clamp(13px, 3vw, 32px) 28px; }
+.history > :is(.day-divider, .history-action):first-child { margin-block-start: auto; }
 .history-action { align-self: center; }
 .history-notice { align-self: center; margin: 22px 0; padding: 7px 12px; border: 1px solid #d8e3d9; border-radius: 9px; color: var(--muted); background: #f7faf5; text-align: center; font-size: .9rem; line-height: 1.5; }
 .day-divider { align-self: center; margin: 5px 0; padding: 4px 10px; border: 1px solid #d7e4d8; border-radius: 20px; color: #456151; background: #e8f1e8; font-size: .76rem; font-weight: 680; }
@@ -302,6 +306,7 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .message-row[data-side="own"] .bubble { border-color: #d2e5d7; border-radius: 13px 13px 4px 13px; background: #e1f0e5; }
 .bubble-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 7px; margin: 0 0 5px; }
 .message-author { overflow-wrap: anywhere; color: var(--accent-dark); font-size: .83rem; font-weight: 750; }
+.message-client { padding: 1px 5px; border: 1px solid #e8dbb6; border-radius: 5px; color: #6d5326; background: #f7edd3; font-size: .72rem; font-weight: 650; }
 .message-kind { color: #596d61; font-size: .73rem; font-weight: 620; }
 .message-text { color: var(--ink); font-size: .95rem; line-height: 1.55; overflow-wrap: anywhere; }
 .message-text > :first-child { margin-top: 0; }
@@ -365,6 +370,37 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .attachment-size { color: var(--muted); white-space: nowrap; }
 .latest-button { position: absolute; z-index: 1; right: 16px; bottom: 15px; box-shadow: 0 5px 16px #234a342c; }
 
+.chat-controls { flex: 0 0 auto; min-width: 0; border-top: 1px solid var(--line); background: var(--surface); }
+.chat-controls-inner { width: min(100%, 900px); margin-inline: auto; padding: 11px clamp(13px, 3vw, 32px); }
+.join-group { display: flex; min-height: 44px; align-items: center; justify-content: space-between; gap: 12px; }
+.join-copy { min-width: 0; }
+.join-title { margin: 0 0 3px; color: var(--ink); font-size: .88rem; font-weight: 700; }
+.join-caption { margin: 0; color: var(--muted); font-size: .81rem; line-height: 1.4; }
+.composer-author { margin: 0 0 6px; color: var(--accent-dark); font-size: .78rem; font-weight: 650; overflow-wrap: anywhere; }
+.composer-entry { display: flex; align-items: flex-end; gap: 8px; }
+.composer-entry textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 46px;
+  max-height: 140px;
+  padding: 11px 15px;
+  field-sizing: content;
+  resize: none;
+  border: 1px solid #c8d8cc;
+  border-radius: 19px;
+  color: var(--ink);
+  background: #fff;
+  font-size: .95rem;
+  line-height: 1.35;
+}
+.composer-entry textarea::placeholder { color: var(--muted); }
+.send-message { min-height: 46px; padding-inline: 14px; border-radius: 19px; }
+.send-message:disabled { cursor: default; }
+.chat-feedback { margin: 5px 0 0; color: var(--accent-dark); font-size: .8rem; line-height: 1.35; }
+.chat-feedback:empty { margin: 0; }
+.chat-feedback[data-failed="true"] { color: #8f493c; }
+
 .empty-content { display: grid; min-height: 0; flex: 1; justify-items: center; align-content: center; padding: 30px; text-align: center; }
 .empty-content h1 { margin: 18px 0 7px; font-size: clamp(1.3rem, 3vw, 1.7rem); letter-spacing: -.034em; }
 .empty-content p { max-width: 34ch; margin: 0; color: var(--muted); line-height: 1.55; }
@@ -405,6 +441,8 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
 .session-profile { flex: 1; min-height: 0; overflow: auto; padding: clamp(14px, 3vw, 28px); }
 .profile-card { max-width: 700px; margin: 0 auto 13px; padding: 20px; border: 1px solid #dce6dc; border-radius: 13px; background: var(--surface); }
 .profile-card h2 { margin: 0 0 12px; font-size: 1rem; }
+.profile-card-heading { display: flex; min-height: 38px; align-items: center; justify-content: space-between; gap: 9px; margin-bottom: 12px; }
+.profile-card-heading h2 { margin: 0; }
 .profile-card p { margin: 0; color: var(--muted); font-size: .9rem; line-height: 1.5; overflow-wrap: anywhere; }
 .profile-fields { display: grid; gap: 13px; margin: 0; }
 .profile-field { display: grid; grid-template-columns: minmax(88px, .38fr) minmax(0, 1fr); gap: 10px; font-size: .89rem; }
@@ -446,6 +484,7 @@ button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
   .details-toggle .icon { display: none; }
   .history { gap: 11px; padding: 15px 10px 24px; }
   .history-scroll { scrollbar-gutter: auto; }
+  .chat-controls-inner { padding: 8px 10px; }
   .bubble { max-width: 87%; padding-inline: 10px; }
   .message-text { font-size: .9rem; }
   .message-row { gap: 6px; }

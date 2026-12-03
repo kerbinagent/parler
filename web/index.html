@@ -19,6 +19,7 @@
         <label for="login-code">Sign-in code</label>
         <input id="login-code" type="password" maxlength="512" required autocomplete="off" autocapitalize="none" spellcheck="false">
         <button id="login-submit" class="button button-primary" type="submit">Open Parler</button>
+        <p class="login-hint">Get your reusable sign-in link with <code>parler ui --link</code>.</p>
       </form>
     </section>
   </main>
@@ -95,6 +96,28 @@
           </div>
           <button type="button" class="button button-primary latest-button" id="jump-latest" hidden>Jump to latest</button>
         </div>
+        <section class="chat-controls" id="chat-controls" aria-label="Conversation actions" hidden>
+          <div class="chat-controls-inner">
+            <div class="join-group" id="join-group" hidden>
+              <div class="join-copy">
+                <p class="join-title" id="join-title"></p>
+                <p class="join-caption" id="join-caption"></p>
+              </div>
+              <button type="button" class="button button-primary" id="join-button">Join group</button>
+            </div>
+            <form class="composer" id="composer" hidden>
+              <label for="message-draft" id="message-label" class="sr-only">Message</label>
+              <p class="composer-author" id="composer-author"></p>
+              <div class="composer-entry">
+                <textarea id="message-draft" rows="1" placeholder="Write a message…" aria-describedby="composer-author"></textarea>
+                <button type="submit" class="button button-primary send-message" id="send-message" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>
+                  <span class="icon icon-send" aria-hidden="true"></span><span id="send-message-label">Send</span>
+                </button>
+              </div>
+            </form>
+            <p class="chat-feedback" id="chat-feedback" role="status"></p>
+          </div>
+        </section>
         <div class="session-profile" id="session-profile" hidden></div>
       </main>
 

@@ -8,6 +8,7 @@ export const MAX_RECEIVE_WAIT_SECONDS = 3600;
 export const MAX_GROUP_MEMBERS = 16;
 export const MAX_GROUP_RECORD_BYTES = 8192;
 export const MAX_SESSION_GROUPS = 256;
+export const CONSOLE_OPERATOR_ID = 'console-operator';
 export const INTEGRATED_CLIENTS = Object.freeze(['codex', 'claude-code', 'agy']);
 export const LIMITS = Object.freeze({
   fileBytes: 10 * MiB,

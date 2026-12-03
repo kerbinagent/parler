@@ -1,6 +1,11 @@
 import http from 'node:http';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runCli } from '../src/cli.mjs';
 import { startWebConsole } from '../src/web-console.mjs';
 
 async function consoleFixture(t, options = {}) {
@@ -65,22 +70,24 @@ test('the loopback console serves only its allowlisted assets and requires a bro
   assert.equal(visits, 1);
 });
 
-test('a sign-in code succeeds once and logout revokes the origin-specific session', async t => {
+test('a sign-in code can be reused and logout revokes only its browser session', async t => {
   const app = await consoleFixture(t), other = await consoleFixture(t);
   const token = app.issueToken();
-  const attempts = await Promise.all([login(app, token), login(app, token)]);
-  assert.deepEqual(attempts.map(response => response.status).sort(), [200, 401]);
-  const { session } = await attempts.find(response => response.ok).json();
-  assert.equal((await getOverview(other, session)).status, 401);
-  assert.equal((await getOverview(app, session)).status, 200);
+  const [first, second] = await Promise.all([acceptedSession(app, token), acceptedSession(app, token)]);
+  assert.notEqual(first, second);
+  assert.equal(app.issueToken(), token);
+  assert.equal((await getOverview(other, first)).status, 401);
+  assert.equal((await getOverview(app, first)).status, 200);
   const logout = await fetch(`${app.url}/api/logout`, {
-    method: 'POST', headers: { origin: app.url, authorization: `Bearer ${session}` },
+    method: 'POST', headers: { origin: app.url, authorization: `Bearer ${first}` },
   });
   assert.equal(logout.status, 204);
-  assert.equal((await getOverview(app, session)).status, 401);
+  assert.equal((await getOverview(app, first)).status, 401);
+  assert.equal((await getOverview(app, second)).status, 200);
+  await acceptedSession(app, token);
 });
 
-test('the console rejects forged hosts and origins without consuming a sign-in code', async t => {
+test('the console accepts its published loopback host and origin', async t => {
   const app = await consoleFixture(t);
   const token = app.issueToken();
   const wrongHost = await new Promise((resolve, reject) => {
@@ -100,15 +107,51 @@ test('the console rejects forged hosts and origins without consuming a sign-in c
   await acceptedSession(app, token);
 });
 
-test('expired bootstrap codes and browser sessions stop authenticating', async t => {
-  let now = Date.now();
-  const app = await consoleFixture(t, { now: () => now });
-  const expired = app.issueToken();
-  now += 16 * 60 * 1000;
-  assert.equal((await login(app, expired)).status, 401);
+test('rotating the sign-in code revokes the old code and all existing browser sessions', async t => {
+  const app = await consoleFixture(t);
+  const previous = app.issueToken();
+  const sessions = await Promise.all([acceptedSession(app, previous), acceptedSession(app, previous)]);
+  const replacement = app.rotateToken();
+  assert.notEqual(replacement, previous);
+  assert.equal(app.issueToken(), replacement);
+  assert.equal((await login(app, previous)).status, 401);
+  for (const session of sessions) assert.equal((await getOverview(app, session)).status, 401);
+  await acceptedSession(app, replacement);
+  const restarted = await consoleFixture(t);
+  assert.equal((await login(restarted, replacement)).status, 401);
+});
+
+test('joining and sending require an authenticated same-origin JSON request', async t => {
+  const joins = [], sends = [];
+  const app = await consoleFixture(t, {
+    envelopeBytes: 128,
+    joinGroup: input => { joins.push(input); return { joined: true }; },
+    sendMessage: input => { sends.push(input); return { queued: true }; },
+  });
   const session = await acceptedSession(app);
-  now += 13 * 60 * 60 * 1000;
-  assert.equal((await getOverview(app, session)).status, 401);
+  function post(path, body, { bearer = session, origin = app.url, type = 'application/json' } = {}) {
+    const headers = { origin, 'content-type': type };
+    if (bearer) headers.authorization = `Bearer ${bearer}`;
+    return fetch(`${app.url}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+  }
+  const group = { group_id: 'open-room' }, message = { to: 'node/session', text: 'Hello' };
+  assert.equal((await post('/api/groups/join', group, { bearer: null })).status, 401);
+  assert.equal((await post('/api/messages', message, { bearer: null })).status, 401);
+  assert.equal((await post('/api/groups/join', group, { origin: 'http://127.0.0.1:1' })).status, 403);
+  assert.equal((await post('/api/messages', message, { origin: 'http://127.0.0.1:1' })).status, 403);
+  assert.equal((await post('/api/messages', message, { type: 'text/plain' })).status, 415);
+  assert.equal((await post('/api/messages', { text: 'x'.repeat(129) })).status, 413);
+  assert.deepEqual(joins, []);
+  assert.deepEqual(sends, []);
+
+  const joined = await post('/api/groups/join', group);
+  assert.equal(joined.status, 200);
+  assert.deepEqual(await joined.json(), { joined: true });
+  assert.deepEqual(joins, [group]);
+  const queued = await post('/api/messages', message);
+  assert.equal(queued.status, 201);
+  assert.deepEqual(await queued.json(), { queued: true });
+  assert.deepEqual(sends, [message]);
 });
 
 test('closing the console releases active browser connections', { timeout: 3000 }, async t => {
@@ -120,4 +163,41 @@ test('closing the console releases active browser connections', { timeout: 3000 
   await app.close();
   finish.resolve({ sessions: [], conversations: [] });
   assert.equal(await responseAborted, true);
+});
+
+test('ui writes a credential to stdout only with --link and rotation uses the local admin route', async t => {
+  const state = await mkdtemp(join(tmpdir(), 'parler-console-cli-'));
+  const url = 'http://127.0.0.1:12345';
+  const codes = ['a', 'b', 'c'].map(letter => letter.repeat(43));
+  const calls = [];
+  let rotation = 0;
+  await writeFile(join(state, 'admin.token'), 'fixture-admin-token', { mode: 0o600 });
+  const socket = http.createServer((request, response) => {
+    calls.push(`${request.method} ${request.url}`);
+    assert.equal(request.headers.authorization, 'Bearer fixture-admin-token');
+    if (request.url === '/local/ui/token/rotate') rotation++;
+    const result = request.url === '/local/info' ? { ui_url: url } : { url, token: codes[rotation] };
+    request.resume();
+    response.end(JSON.stringify(result));
+  });
+  socket.listen(join(state, 'daemon.sock'));
+  await once(socket, 'listening');
+  t.after(async () => {
+    await new Promise(resolve => socket.close(resolve));
+    await rm(state, { recursive: true, force: true });
+  });
+
+  async function ui(...args) {
+    let output = '';
+    const status = await runCli(['--state', state, 'ui', ...args], { stdout: { write: text => { output += text; } } });
+    assert.equal(status, 0);
+    return output;
+  }
+  assert.deepEqual(JSON.parse(await ui()), { ui_url: url });
+  assert.equal(await ui('--link'), `${url}/#token=${codes[0]}\n`);
+  assert.deepEqual(JSON.parse(await ui('rotate')), { ui_url: url });
+  assert.equal(await ui('rotate', '--link'), `${url}/#token=${codes[2]}\n`);
+  assert.deepEqual(calls, [
+    'GET /local/info', 'POST /local/ui/token', 'POST /local/ui/token/rotate', 'POST /local/ui/token/rotate',
+  ]);
 });

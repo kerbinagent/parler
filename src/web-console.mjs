@@ -2,11 +2,10 @@ import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
-import { AppError, fail, sha256 } from './common.mjs';
+import { AppError, LIMITS, equalSecret, fail, sha256 } from './common.mjs';
 import { readJson } from './transport.mjs';
 
-const TOKEN_TTL_MS = 15 * 60 * 1000;
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const MAX_BROWSER_SESSIONS = 32;
 const SECRET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const ASSETS = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -38,46 +37,45 @@ function secretKey(value) {
   if (typeof value === 'string' && SECRET_PATTERN.test(value)) return sha256(value);
 }
 
-function remember(records, key, record, now, maxRecords) {
-  for (const [id, saved] of records) {
-    if (saved.expires <= now) records.delete(id);
+function readConsoleJson(request, maxBytes) {
+  if (!/^application\/json(?:\s*;|$)/i.test(request.headers['content-type'] ?? '')) {
+    fail('UNSUPPORTED_MEDIA_TYPE', 'Use a JSON console request', 415);
   }
-  if (records.size >= maxRecords) records.delete(records.keys().next().value);
-  records.set(key, record);
+  return readJson(request, maxBytes);
 }
 
-export async function startWebConsole({ overview, conversation, now = Date.now }) {
-  const tokens = new Map();
-  const sessions = new Map();
+export async function startWebConsole({ overview, conversation, joinGroup, sendMessage, envelopeBytes = LIMITS.envelopeBytes }) {
+  const sessions = new Set();
+  const writes = new Map([
+    ['/api/groups/join', { handle: joinGroup, status: 200 }],
+    ['/api/messages', { handle: sendMessage, status: 201 }],
+  ]);
+  let token = freshSecret(), tokenKey = secretKey(token);
   let url, host, closing;
 
-  function issueToken() {
-    const token = freshSecret(), time = now();
-    remember(tokens, secretKey(token), { expires: time + TOKEN_TTL_MS }, time, 16);
+  function issueToken() { return token; }
+
+  function rotateToken() {
+    token = freshSecret();
+    tokenKey = secretKey(token);
+    sessions.clear();
     return token;
   }
 
   function authenticate(request) {
     const header = request.headers.authorization;
     const key = header?.startsWith('Bearer ') ? secretKey(header.slice(7)) : undefined;
-    const session = sessions.get(key);
-    if (!session || session.expires <= now()) fail('UNAUTHORIZED', 'Sign in to the Parler console', 401);
+    if (!sessions.has(key)) fail('UNAUTHORIZED', 'Sign in to the Parler console', 401);
     return key;
   }
 
   async function login(request, response) {
-    if (!/^application\/json(?:\s*;|$)/i.test(request.headers['content-type'] ?? '')) {
-      fail('UNSUPPORTED_MEDIA_TYPE', 'Use a JSON sign-in request', 415);
-    }
-    const { token } = await readJson(request, 1024);
-    const key = secretKey(token);
-    const record = tokens.get(key);
-    tokens.delete(key);
-    const time = now();
-    if (!record || record.expires <= time) fail('INVALID_TOKEN', 'Sign-in code is invalid or expired', 401);
+    const input = await readConsoleJson(request, 1024);
+    if (!equalSecret(secretKey(input.token), tokenKey)) fail('INVALID_TOKEN', 'Sign-in code is invalid', 401);
     // The browser keeps this value in origin-scoped sessionStorage. Cookies also cross loopback ports.
     const session = freshSecret();
-    remember(sessions, secretKey(session), { expires: time + SESSION_TTL_MS }, time, 32);
+    if (sessions.size >= MAX_BROWSER_SESSIONS) sessions.delete(sessions.values().next().value);
+    sessions.add(secretKey(session));
     json(response, 200, { session });
   }
 
@@ -114,6 +112,15 @@ export async function startWebConsole({ overview, conversation, now = Date.now }
         send(response, 204);
         return;
       }
+      const write = method === 'POST' ? writes.get(route) : undefined;
+      if (write?.handle) {
+        authenticate(request);
+        const input = await readConsoleJson(request, envelopeBytes);
+        // A rotation can revoke this session while the browser is uploading the request.
+        authenticate(request);
+        json(response, write.status, await write.handle(input));
+        return;
+      }
       if (method === 'GET' && route === '/api/overview') {
         authenticate(request);
         json(response, 200, await overview());
@@ -144,11 +151,10 @@ export async function startWebConsole({ overview, conversation, now = Date.now }
     closing ??= new Promise(resolve => {
       server.close(resolve);
       server.closeAllConnections();
-      tokens.clear();
       sessions.clear();
     });
     return closing;
   }
 
-  return { url, issueToken, close };
+  return { url, issueToken, rotateToken, close };
 }

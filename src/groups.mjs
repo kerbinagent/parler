@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import {
-  MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, address, canonicalJson, cleanText, fail, groupRoster, identifier, managedGroupId,
+  CONSOLE_OPERATOR_ID, MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, address, canonicalJson, cleanText, fail, groupRoster, identifier, managedGroupId,
 } from './common.mjs';
 
 const REMOTE_ACTIONS = new Set(['invite', 'join', 'leave', 'rename', 'nick']);
 const MAX_DIRECTORY_RESULTS = 100;
 const normalize = value => value.trim().toLowerCase();
 const permits = (allow, sessionId) => !allow || allow.includes('*') || allow.includes(sessionId);
+const isConsoleOperator = session => session.client_kind === 'human' && session.session_id === CONSOLE_OPERATOR_ID;
 
 export class Groups {
   constructor({ store, nodeId, requestPeer, peerFor, onChange = () => {} }) {
@@ -88,7 +89,9 @@ export class Groups {
     const rows = this.db.prepare(`SELECT g.authority,g.record,a.alias FROM managed_groups g
       LEFT JOIN managed_group_aliases a ON a.room=g.id AND a.session=?
       WHERE json_extract(g.record,'$.open')=1
-         OR EXISTS (SELECT 1 FROM json_each(g.record,'$.members') WHERE value=?)`).all(session.session_id, session.address);
+         OR g.authority=?
+         OR EXISTS (SELECT 1 FROM json_each(g.record,'$.members') WHERE value=?)`)
+      .all(session.session_id, isConsoleOperator(session) ? this.nodeId : '', session.address);
     const visible = [];
     for (const row of rows) {
       const room = JSON.parse(row.record);
@@ -118,14 +121,14 @@ export class Groups {
     return { groups: groups.slice(0, MAX_DIRECTORY_RESULTS), ...(groups.length > MAX_DIRECTORY_RESULTS ? { truncated: true } : {}) };
   }
 
-  find(session, selector, { memberOnly = false } = {}) {
+  find(session, selector, { memberOnly = false, idOnly = false } = {}) {
     cleanText(selector, 'group name or ID', 128);
     const rooms = this.#visible(session).filter(room => !memberOnly || room.membership === 'joined');
     const selected = normalize(selector);
     const exactId = rooms.filter(room => room.id === selector);
     const byAlias = rooms.filter(room => room.local_alias && normalize(room.local_alias) === selected);
     const byTitle = rooms.filter(room => normalize(room.title) === selected);
-    const matches = exactId.length ? exactId : byAlias.length ? byAlias : byTitle;
+    const matches = idOnly || exactId.length ? exactId : byAlias.length ? byAlias : byTitle;
     if (!matches.length) fail('NOT_FOUND', 'Group not found. Search the group directory or use an exact ID.', 404);
     if (matches.length !== 1) fail('AMBIGUOUS_GROUP', 'Multiple groups match. Choose one from group list or use its exact ID.', 409);
     return matches[0];
@@ -172,6 +175,15 @@ export class Groups {
     return peer;
   }
 
+  canJoin(room, session) {
+    if (room.version !== 1 || room.members.includes(session.address) || room.members.length >= MAX_GROUP_MEMBERS) return false;
+    const { nodeId, sessionId } = address(room.owner);
+    if (nodeId === this.nodeId) return room.open || isConsoleOperator(session);
+    const peer = this.peerFor(nodeId);
+    return Boolean(room.open && peer?.token && peer.endpoint && permits(peer.allowed_sources, sessionId)
+      && permits(peer.allowed_destinations, session.session_id));
+  }
+
   async current(input, session) {
     this.#local(session);
     const room = groupRoster(input);
@@ -191,9 +203,9 @@ export class Groups {
     return latest;
   }
 
-  #applyChange(room, actor, action, input) {
+  #applyChange(room, actor, action, input, { allowPrivateJoin = false } = {}) {
     const joined = room.members.includes(actor);
-    if (!joined && (action !== 'join' || !room.open)) fail('FORBIDDEN', 'Join the group before changing it', 403);
+    if (!joined && (action !== 'join' || (!room.open && !allowPrivateJoin))) fail('FORBIDDEN', 'Join the group before changing it', 403);
     const next = { ...room };
     switch (action) {
       case 'join':
@@ -228,9 +240,9 @@ export class Groups {
     return updated;
   }
 
-  async operate(session, selector, action, input = {}) {
+  async operate(session, selector, action, input = {}, options) {
     this.#local(session, { active: true });
-    const room = this.find(session, selector);
+    const room = this.find(session, selector, options);
     if (action === 'forget' && room.version !== 1) return this.store.forgetGroup(session.session_id, room.id);
     if (room.version !== 1) fail('IMMUTABLE_GROUP', 'This legacy group has a fixed title and roster', 409);
     if (action === 'alias') {
@@ -248,8 +260,9 @@ export class Groups {
     if (action === 'nick') payload.alias = cleanText(input.alias, 'group nickname', 80, { allowEmpty: true });
     const { nodeId } = address(room.owner);
     let updated;
-    if (nodeId === this.nodeId) updated = this.#applyChange(this.#hosted(room.id), session.address, action, payload);
-    else {
+    if (nodeId === this.nodeId) {
+      updated = this.#applyChange(this.#hosted(room.id), session.address, action, payload, { allowPrivateJoin: isConsoleOperator(session) });
+    } else {
       const peer = this.#requirePeer(room, session);
       const response = await this.requestPeer(peer, {
         nodeId: this.nodeId, method: 'POST', path: `/v0/groups/${room.id}/${action}`, body: payload, timeoutMs: 3000,
@@ -327,14 +340,15 @@ export class Groups {
     });
   }
 
-  hostRooms() {
+  hostRooms({ hostedOnly = false } = {}) {
     const rows = this.db.prepare(`WITH rooms AS (
       SELECT g.id, g.authority, g.record, EXISTS (
         SELECT 1 FROM json_each(g.record,'$.members') m JOIN sessions s ON m.value=? || '/' || s.id
       ) AS has_local_member FROM managed_groups g
     )
     SELECT authority, record, has_local_member FROM rooms
-    WHERE has_local_member OR json_extract(record,'$.open')=1 ORDER BY id`).all(this.nodeId);
+    WHERE (? AND authority=?) OR (NOT ? AND (has_local_member OR json_extract(record,'$.open')=1)) ORDER BY id`)
+      .all(this.nodeId, Number(hostedOnly), this.nodeId, Number(hostedOnly));
     const visible = [];
     for (const row of rows) {
       const room = JSON.parse(row.record);

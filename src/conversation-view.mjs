@@ -1,34 +1,127 @@
-import { fail, sha256 } from './common.mjs';
+import {
+  address, CONSOLE_OPERATOR_ID, fail, filename, groupRoster, identifier, LIMITS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, sha256,
+} from './common.mjs';
 
 const PAGE_SIZE = 50;
+const DIRECTORY_REFRESH_MS = 3000;
+const DIRECTORY_CACHE_MS = 120000;
+const PEER_TIMEOUT_MS = 2500;
+const MAX_SIMULTANEOUS_DIRECTORIES = 8;
+const DIRECTORY_BYTES = MAX_SESSION_GROUPS * (MAX_GROUP_RECORD_BYTES + 2048) + 1024;
+const HISTORY_BYTES = PAGE_SIZE * (LIMITS.envelopeBytes + 1024) + 1024;
+const ROOM_ID = /^[a-f0-9]{64}$/;
+const MESSAGE_KINDS = new Set(['message', 'request', 'progress', 'result', 'error']);
+const MESSAGE_STATES = new Set(['queued', 'retry', 'persisted_remote', 'acknowledged', 'rejected', 'expired']);
 
-function directId(from, to) {
+export function directConversationId(from, to) {
   return 'direct-' + sha256(JSON.stringify([from, to].sort()));
 }
 
-function groupId(id) { return 'group-' + id; }
+export function groupConversationId(id) { return 'group-' + id; }
 
-export function createConversationView({ store, groups, label, peerLabel }) {
+function humanAuthor(from) {
+  return from.split('/').at(-1) === CONSOLE_OPERATOR_ID ? { author_kind: 'human' } : {};
+}
+
+function messagePreview(text, from, createdAt) {
+  return { text, from, created_at: createdAt, ...humanAuthor(from) };
+}
+
+function messageView({ id, from, to, created_at, kind, status, body, attachments = [] }) {
+  return {
+    id, from, to, created_at, kind, ...(status && { status }), ...humanAuthor(from),
+    body: { text: body.text },
+    attachments: attachments.map(attachment => ({ filename: attachment.filename, size_bytes: attachment.size_bytes })),
+  };
+}
+
+function keyFor(createdAt, from, id) { return [Date.parse(createdAt), from, id]; }
+function compareKeys(a, b) {
+  return a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) || (a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0);
+}
+
+function groupCursor(raw) {
+  if (raw === undefined) return;
+  if (typeof raw !== 'string' || !/^g1-[A-Za-z0-9_-]{1,600}$/.test(raw)) fail('INVALID_INPUT', 'Invalid conversation cursor');
+  try {
+    const value = JSON.parse(Buffer.from(raw.slice(3), 'base64url').toString('utf8'));
+    if (!Array.isArray(value) || value.length !== 3 || !Number.isSafeInteger(value[0])) throw new Error();
+    address(value[1]);
+    identifier(value[2], 'message ID');
+    return value;
+  } catch {
+    fail('INVALID_INPUT', 'Invalid conversation cursor');
+  }
+}
+
+function formatGroupPage(entries, hasOlder) {
+  const page = entries.slice(0, PAGE_SIZE);
+  const oldest = page.at(-1);
+  return {
+    messages: page.map(entry => entry.message).reverse(),
+    ...(oldest && hasOlder && { next_cursor: 'g1-' + Buffer.from(JSON.stringify(oldest.key)).toString('base64url') }),
+  };
+}
+
+function validatePreview(value) {
+  if (value == null) return null;
+  address(value.from);
+  if (typeof value.text !== 'string' || [...value.text].length > 200
+      || typeof value.created_at !== 'string' || !Number.isFinite(Date.parse(value.created_at))) {
+    fail('INVALID_RESPONSE', 'Peer returned an invalid room preview', 502);
+  }
+  return messagePreview(value.text, value.from, new Date(value.created_at).toISOString());
+}
+
+function validateHistoryMessage(value) {
+  identifier(value?.id, 'message ID');
+  address(value.from);
+  address(value.to);
+  if (typeof value.created_at !== 'string' || !Number.isFinite(Date.parse(value.created_at)) || !MESSAGE_KINDS.has(value.kind)
+      || (value.status !== undefined && !MESSAGE_STATES.has(value.status)) || typeof value.body?.text !== 'string'
+      || Buffer.byteLength(value.body.text) > LIMITS.envelopeBytes || !Array.isArray(value.attachments)
+      || value.attachments.length > LIMITS.attachmentCount) {
+    fail('INVALID_RESPONSE', 'Peer returned an invalid room message', 502);
+  }
+  for (const item of value.attachments) {
+    filename(item?.filename);
+    if (!Number.isSafeInteger(item.size_bytes) || item.size_bytes < 0 || item.size_bytes > LIMITS.fileBytes) {
+      fail('INVALID_RESPONSE', 'Peer returned invalid attachment metadata', 502);
+    }
+  }
+  const message = messageView({ ...value, created_at: new Date(value.created_at).toISOString() });
+  return { message, key: keyFor(message.created_at, message.from, message.id) };
+}
+
+export function createConversationView({
+  store, groups, label, peerLabel = () => undefined, consolePeers = () => [], requestPeer,
+}) {
   const localRooms = store.db.prepare('SELECT roster FROM chat_groups GROUP BY id');
   const previews = store.db.prepare(`SELECT id, sender, json_extract(envelope,'$.to') AS recipient,
     json_extract(envelope,'$.group.id') AS group_id, json_extract(envelope,'$.group.title') AS group_title,
     json_extract(envelope,'$.group.message_id') AS logical_id, json_extract(envelope,'$.created_at') AS created_at,
     substr(json_extract(envelope,'$.body.text'),1,200) AS preview
     FROM messages WHERE retain>? ORDER BY rowid DESC`);
+  const groupPreviews = store.db.prepare(`SELECT sender, json_extract(envelope,'$.group.id') AS group_id,
+    json_extract(envelope,'$.group.message_id') AS logical_id, json_extract(envelope,'$.created_at') AS created_at,
+    substr(json_extract(envelope,'$.body.text'),1,200) AS preview
+    FROM messages WHERE retain>? AND json_type(envelope,'$.group')='object' ORDER BY rowid DESC`);
   const directPairs = store.db.prepare(`SELECT DISTINCT sender, json_extract(envelope,'$.to') AS recipient
     FROM messages WHERE retain>? AND json_type(envelope,'$.group') IS NULL`);
-  const managedHistory = timelineQuery(`json_extract(envelope,'$.group.id')=?`,
-    `json_extract(envelope,'$.group.message_id')`);
-  const directHistory = timelineQuery(`json_type(envelope,'$.group') IS NULL AND (
-    (sender=? AND json_extract(envelope,'$.to')=?) OR (sender=? AND json_extract(envelope,'$.to')=?))`, 'id');
-
-  function timelineQuery(condition, logicalId) {
-    return store.db.prepare(`WITH copies AS (
-      SELECT rowid AS cursor, envelope, status,
-        row_number() OVER (PARTITION BY sender, ${logicalId} ORDER BY rowid) AS copy
-      FROM messages WHERE retain>? AND (${condition})
+  const directHistory = store.db.prepare(`WITH copies AS (
+    SELECT rowid AS cursor,envelope,status,row_number() OVER (PARTITION BY sender,id ORDER BY rowid) AS copy
+    FROM messages WHERE retain>? AND json_type(envelope,'$.group') IS NULL AND (
+      (sender=? AND json_extract(envelope,'$.to')=?) OR (sender=? AND json_extract(envelope,'$.to')=?))
     ) SELECT cursor,envelope,status FROM copies WHERE copy=1 AND cursor<? ORDER BY cursor DESC LIMIT ?`);
-  }
+  const groupHistory = store.db.prepare(`WITH copies AS (
+    SELECT rowid AS row_id,sender,json_extract(envelope,'$.group.message_id') AS logical_id,
+      json_extract(envelope,'$.created_at') AS created_at,
+      row_number() OVER (PARTITION BY sender,json_extract(envelope,'$.group.message_id') ORDER BY rowid) AS copy
+    FROM messages WHERE retain>? AND json_extract(envelope,'$.group.id')=?
+    ) SELECT row_id,sender,logical_id,created_at FROM copies WHERE copy=1`);
+  const byRowId = store.db.prepare('SELECT envelope,status FROM messages WHERE rowid=?');
+  const directories = new Map();
+  let refreshing;
 
   function roomsById() {
     const rooms = new Map(localRooms.all().map(row => {
@@ -39,7 +132,106 @@ export function createConversationView({ store, groups, label, peerLabel }) {
     return rooms;
   }
 
-  function overview() {
+  function updatePreview(chat, preview) {
+    if (preview && (!chat.updated_at || Date.parse(preview.created_at) > Date.parse(chat.updated_at))) {
+      chat.updated_at = preview.created_at;
+      chat.last_message = preview;
+    }
+  }
+
+  function hostedRooms() {
+    return groups.hostRooms({ hostedOnly: true })
+      .filter(room => room.version === 1 && address(room.owner).nodeId === store.nodeId);
+  }
+
+  function peerOverview() {
+    const rooms = new Map(hostedRooms().map(input => {
+      const room = groupRoster(input);
+      return [room.id, { ...room, last_message: null, message_count: 0 }];
+    }));
+    const seen = new Set();
+    for (const row of groupPreviews.iterate(store.now())) {
+      const room = rooms.get(row.group_id);
+      if (!room) continue;
+      const key = JSON.stringify([row.group_id, row.sender, row.logical_id]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      room.message_count++;
+      if (!room.last_message || Date.parse(row.created_at) > Date.parse(room.last_message.created_at)) {
+        room.last_message = messagePreview(row.preview ?? '', row.sender, new Date(row.created_at).toISOString());
+      }
+    }
+    return { node_id: store.nodeId, groups: [...rooms.values()] };
+  }
+
+  function validateDirectory(peer, value) {
+    if (value?.node_id !== peer.node_id || !Array.isArray(value.groups) || value.groups.length > MAX_SESSION_GROUPS) {
+      fail('INVALID_RESPONSE', 'Peer returned an invalid room directory', 502);
+    }
+    const rooms = new Map();
+    for (const entry of value.groups) {
+      const room = groupRoster(entry);
+      if (room.version !== 1 || address(room.owner).nodeId !== peer.node_id || rooms.has(room.id)
+          || !Number.isSafeInteger(entry.message_count) || entry.message_count < 0) {
+        fail('INVALID_RESPONSE', 'Peer returned invalid room metadata', 502);
+      }
+      rooms.set(room.id, { room, last_message: validatePreview(entry.last_message), message_count: entry.message_count });
+    }
+    return rooms;
+  }
+
+  function authorizedDirectoryPeers() {
+    const peers = new Map(consolePeers().map(peer => [peer.node_id, peer]));
+    for (const [nodeId, directory] of directories) {
+      const peer = peers.get(nodeId);
+      if (!peer || directory.endpoint !== peer.endpoint || directory.certificate !== peer.certificate
+          || directory.token !== peer.token || directory.incomingToken !== peer.incoming_token) directories.delete(nodeId);
+    }
+    return peers;
+  }
+
+  async function refreshDirectories() {
+    if (refreshing) return refreshing;
+    const now = store.now();
+    const candidates = [...authorizedDirectoryPeers().values()]
+      .filter(peer => !directories.has(peer.node_id) || directories.get(peer.node_id).retryAt <= now)
+      .sort((a, b) => (directories.get(a.node_id)?.retryAt ?? 0) - (directories.get(b.node_id)?.retryAt ?? 0))
+      .slice(0, MAX_SIMULTANEOUS_DIRECTORIES);
+    if (!candidates.length) return;
+    refreshing = Promise.all(candidates.map(async peer => {
+      const previous = directories.get(peer.node_id);
+      const entry = {
+        endpoint: peer.endpoint, certificate: peer.certificate, token: peer.token, incomingToken: peer.incoming_token,
+        retryAt: now + DIRECTORY_REFRESH_MS, updatedAt: previous?.updatedAt ?? 0, rooms: previous?.rooms ?? new Map(),
+      };
+      directories.set(peer.node_id, entry);
+      try {
+        const value = await requestPeer(peer, {
+          path: '/v0/console/groups', nodeId: store.nodeId, timeoutMs: PEER_TIMEOUT_MS, maxResponseBytes: DIRECTORY_BYTES,
+        });
+        entry.rooms = validateDirectory(peer, value);
+        entry.updatedAt = store.now();
+      } catch (error) {
+        if ([401, 403, 404].includes(error.status)) entry.rooms = new Map();
+        entry.retryAt = store.now() + 15000;
+      }
+    })).finally(() => { refreshing = undefined; });
+    return refreshing;
+  }
+
+  function remoteRooms() {
+    authorizedDirectoryPeers();
+    const now = store.now();
+    const rooms = new Map();
+    for (const directory of directories.values()) {
+      if (now - directory.updatedAt > DIRECTORY_CACHE_MS) continue;
+      for (const [id, room] of directory.rooms) rooms.set(id, room);
+    }
+    return rooms;
+  }
+
+  async function overview(operator) {
+    await refreshDirectories();
     const now = store.now();
     const sessions = store.directorySessions().map(session => ({
       address: session.address, title: session.title, client_kind: session.client_kind,
@@ -47,24 +239,34 @@ export function createConversationView({ store, groups, label, peerLabel }) {
       host_label: session.node_id === store.nodeId ? label : peerLabel(session.node_id) ?? session.node_id,
     }));
     const names = new Map(sessions.map(session => [session.address, session.title]));
+    const localMembers = new Set(sessions.filter(session => session.address.startsWith(store.nodeId + '/')).map(session => session.address));
+    if (operator) localMembers.add(operator.address);
     const chats = new Map();
     const storedRooms = roomsById();
+    const authorities = remoteRooms();
+    for (const { room } of authorities.values()) {
+      const local = storedRooms.get(room.id);
+      if (!local || local.revision < room.revision) storedRooms.set(room.id, room);
+    }
     for (const room of storedRooms.values()) {
-      const id = groupId(room.id);
+      const id = groupConversationId(room.id);
       chats.set(id, {
-        id, kind: 'group', title: room.title, members: [...room.members], aliases: room.aliases,
-        membership: room.membership,
+        id, kind: 'group', group_id: room.id, title: room.title, members: [...room.members], aliases: room.aliases,
+        membership: room.members.some(member => localMembers.has(member)) ? 'joined' : room.membership ?? 'discoverable',
+        operator_joined: Boolean(operator && room.members.includes(operator.address)),
+        can_join: Boolean(operator && room.version === 1 && groups.canJoin?.(room, operator)),
         last_message: null, updated_at: null, message_count: 0,
       });
     }
     const seen = new Set();
     for (const row of previews.iterate(now)) {
       const members = [...new Set([row.sender, row.recipient])].sort();
-      const id = row.group_id ? groupId(row.group_id) : directId(row.sender, row.recipient);
+      const id = row.group_id ? groupConversationId(row.group_id) : directConversationId(row.sender, row.recipient);
       let chat = chats.get(id);
       if (!chat) {
         chat = {
           id, kind: row.group_id ? 'group' : 'direct',
+          ...(row.group_id && { group_id: row.group_id, operator_joined: false, can_join: false }),
           title: row.group_id ? row.group_title : members.map(member => names.get(member) ?? member).join(' · '),
           members, last_message: null, updated_at: null, message_count: 0,
         };
@@ -76,47 +278,104 @@ export function createConversationView({ store, groups, label, peerLabel }) {
       if (seen.has(key)) continue;
       seen.add(key);
       chat.message_count++;
-      if (!chat.updated_at || Date.parse(row.created_at) > Date.parse(chat.updated_at)) {
-        chat.updated_at = row.created_at;
-        chat.last_message = { text: row.preview ?? '', from: row.sender, created_at: row.created_at };
-      }
+      updatePreview(chat, messagePreview(row.preview ?? '', row.sender, row.created_at));
+    }
+    for (const { room, last_message, message_count } of authorities.values()) {
+      const chat = chats.get(groupConversationId(room.id));
+      chat.message_count = Math.max(chat.message_count, message_count);
+      updatePreview(chat, last_message);
     }
     const conversations = [...chats.values()].sort((a, b) =>
       (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0) || a.title.localeCompare(b.title));
-    return { node_id: store.nodeId, label, sessions, conversations };
+    return {
+      node_id: store.nodeId, label, sessions, conversations,
+      ...(operator && { operator: { address: operator.address, title: operator.title, client_kind: 'human' } }),
+    };
   }
 
-  function conversation(id, before) {
+  function rowMessage(row) {
+    const envelope = JSON.parse(row.envelope);
+    return messageView({ ...envelope, id: envelope.group?.message_id ?? envelope.id, status: row.status });
+  }
+
+  function localGroupPage(id, before) {
+    const metadata = [];
+    for (const row of groupHistory.iterate(store.now(), id)) {
+      const key = keyFor(row.created_at, row.sender, row.logical_id);
+      if (!before || compareKeys(key, before) < 0) metadata.push({ rowId: row.row_id, key });
+    }
+    metadata.sort((a, b) => compareKeys(b.key, a.key));
+    return {
+      entries: metadata.slice(0, PAGE_SIZE + 1).map(entry => ({ key: entry.key, message: rowMessage(byRowId.get(entry.rowId)) })),
+      hasOlder: metadata.length > PAGE_SIZE,
+    };
+  }
+
+  function peerConversation(id, before) {
+    if (!ROOM_ID.test(id) || !hostedRooms().some(room => room.id === id)) fail('NOT_FOUND', 'Conversation not found', 404);
+    const page = localGroupPage(id, groupCursor(before));
+    return { node_id: store.nodeId, group_id: id, ...formatGroupPage(page.entries, page.hasOlder) };
+  }
+
+  async function remoteGroupPage(peer, id, before, boundary) {
+    try {
+      const query = before === undefined ? '' : '?' + new URLSearchParams({ before });
+      const value = await requestPeer(peer, {
+        path: `/v0/console/groups/${id}${query}`, nodeId: store.nodeId, timeoutMs: PEER_TIMEOUT_MS, maxResponseBytes: HISTORY_BYTES,
+      });
+      const current = authorizedDirectoryPeers().get(peer.node_id);
+      if (!current || peer.endpoint !== current.endpoint || peer.certificate !== current.certificate
+          || peer.token !== current.token || peer.incoming_token !== current.incoming_token) return;
+      if (value?.node_id !== peer.node_id || value.group_id !== id || !Array.isArray(value.messages) || value.messages.length > PAGE_SIZE) return;
+      const entries = value.messages.map(validateHistoryMessage).sort((a, b) => compareKeys(b.key, a.key));
+      if (boundary && entries.some(entry => compareKeys(entry.key, boundary) >= 0)) return;
+      const oldest = entries.at(-1);
+      const next = groupCursor(value.next_cursor);
+      if (next && (entries.length !== PAGE_SIZE || !oldest || compareKeys(oldest.key, next) !== 0)) return;
+      return { entries, hasOlder: Boolean(next) };
+    } catch {
+      // The console can still use committed local copies during peer outages.
+    }
+  }
+
+  function directConversation(id, before) {
     if (before !== undefined && (typeof before !== 'string' || !/^[1-9]\d{0,14}$/.test(before))) {
       fail('INVALID_INPUT', 'Invalid conversation cursor');
     }
     const now = store.now();
+    const pair = directPairs.all(now).find(row => directConversationId(row.sender, row.recipient) === id);
+    if (!pair) fail('NOT_FOUND', 'Conversation not found', 404);
     const cursor = before === undefined ? Number.MAX_SAFE_INTEGER : Number(before);
-    let rows;
-    if (/^group-[a-f0-9]{64}$/.test(id)) {
-      const roomId = id.slice('group-'.length);
-      rows = managedHistory.all(now, roomId, cursor, PAGE_SIZE + 1);
-      if (!rows.length && before === undefined && !roomsById().has(roomId)) fail('NOT_FOUND', 'Conversation not found', 404);
-    } else if (/^direct-[a-f0-9]{64}$/.test(id)) {
-      const pair = directPairs.all(now).find(row => directId(row.sender, row.recipient) === id);
-      if (!pair) fail('NOT_FOUND', 'Conversation not found', 404);
-      rows = directHistory.all(now, pair.sender, pair.recipient, pair.recipient, pair.sender, cursor, PAGE_SIZE + 1);
-    } else fail('NOT_FOUND', 'Conversation not found', 404);
-
+    const rows = directHistory.all(now, pair.sender, pair.recipient, pair.recipient, pair.sender, cursor, PAGE_SIZE + 1);
     const page = rows.slice(0, PAGE_SIZE);
-    const messages = page.map(row => {
-      const envelope = JSON.parse(row.envelope);
-      return {
-        id: envelope.group?.message_id ?? envelope.id,
-        from: envelope.from, to: envelope.to, created_at: envelope.created_at, kind: envelope.kind, status: row.status,
-        body: { text: envelope.body.text },
-        attachments: (envelope.attachments ?? []).map(attachment => ({
-          filename: attachment.filename, size_bytes: attachment.size_bytes,
-        })),
-      };
-    }).reverse();
-    return { messages, ...(rows.length > PAGE_SIZE && { next_cursor: String(page.at(-1).cursor) }) };
+    return {
+      messages: page.map(rowMessage).reverse(),
+      ...(rows.length > PAGE_SIZE && { next_cursor: String(page.at(-1).cursor) }),
+    };
   }
 
-  return { overview, conversation };
+  async function conversation(id, before) {
+    if (/^direct-[a-f0-9]{64}$/.test(id)) return directConversation(id, before);
+    if (!/^group-[a-f0-9]{64}$/.test(id)) fail('NOT_FOUND', 'Conversation not found', 404);
+    const roomId = id.slice('group-'.length);
+    const boundary = groupCursor(before);
+    const stored = roomsById().get(roomId);
+    let room = stored ?? remoteRooms().get(roomId)?.room;
+    if (!room) {
+      await refreshDirectories();
+      room = roomsById().get(roomId) ?? remoteRooms().get(roomId)?.room;
+    }
+    const peer = room?.version === 1 ? authorizedDirectoryPeers().get(address(room.owner).nodeId) : undefined;
+    const remote = peer ? await remoteGroupPage(peer, roomId, before, boundary) : undefined;
+    const local = localGroupPage(roomId, boundary);
+    if (!room && !local.entries.length && before === undefined) fail('NOT_FOUND', 'Conversation not found', 404);
+    const combined = new Map();
+    for (const entry of [...(remote?.entries ?? []), ...local.entries]) {
+      combined.set(JSON.stringify([entry.message.from, entry.message.id]), entry);
+    }
+    const entries = [...combined.values()].sort((a, b) => compareKeys(b.key, a.key));
+    return formatGroupPage(entries, entries.length > PAGE_SIZE || local.hasOlder || remote?.hasOlder);
+  }
+
+  return { overview, conversation, peerOverview, peerConversation };
 }

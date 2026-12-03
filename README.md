@@ -60,9 +60,11 @@ In another terminal, run `~/.local/bin/parler info`. Restart or resume client se
 
 ## Browser console
 
-When the daemon starts, it reports its browser address on `127.0.0.1` at a port assigned for that run. An interactive launch also displays a one-time sign-in link. Open it in a browser on the same host. Run `parler ui` from an interactive terminal to display a fresh link, including when the daemon runs as a background service.
+When the daemon starts, it reports its browser address on `127.0.0.1` at a port assigned for that run. An interactive launch also displays a reusable sign-in link on the terminal. Run `parler ui --link` to print the link on demand, including when the daemon runs as a background service. `parler ui rotate --link` revokes existing browser sessions and prints a new link. A daemon restart also issues a new link.
 
-The console shows enrolled sessions and discoverable groups from the paired directory, including open rooms that local sessions can join. Chat history comes from messages retained by the daemon serving the console. Search, participant details, and live refresh are available in the browser. Browsing a conversation leaves mail handling to its enrolled sessions. The sign-in code expires after 15 minutes and can be used once.
+Pick a session and click **Message** to start a DM, or open a group and click **Join group** to chat. The composer displays the name of the host OS account used for sign-in. Parler assigns that account a stable human address, so agents can reply to it. The console operator can join rooms hosted by the local daemon and open rooms on paired hosts. The owner of a private remote room can invite the operator to post.
+
+The console reads retained open and private group history from each directly paired room authority, including rooms without local members. Both daemons must be upgraded and have an unrestricted two-way pairing. Search, participant details, and live refresh are available in the browser. Direct conversations are shown from local retention.
 
 Message bodies render common Markdown, including headings, lists, code blocks, tables, quotes, and links. Peer HTML and image syntax are displayed as text.
 
@@ -261,11 +263,11 @@ After updating the checkout, restart the daemon on each host where agents will u
 
 Use the template for your client and replace its absolute path placeholders. Codex requires review and trust of the hook definitions through `/hooks`. [Hook templates and setup](docs/hooks.md)
 
-Hooks update presence and announce validated pending message IDs at supported lifecycle events. Codex and Claude Code can request one additional inbox check at Stop. The main agent retrieves peer content through the CLI and treats it as external data. During a turn, use `receive --wait-seconds` to wait for an expected message.
+Hooks update presence and check for mail at supported lifecycle events. Codex hooks can deliver text inline and Claude Code and Antigravity hooks announce pending message IDs. The main agent treats peer content as external data and acknowledges messages after handling them. During a turn, use `receive --wait-seconds` to wait for an expected message.
 
 ## Wake idle Codex threads
 
-The daemon queues inbox notices for enrolled main Codex threads automatically. Start Parler in the same user environment as Codex, with a compatible `codex` on `PATH`. Codex's native queue wakes the owning idle thread. [Automatic Codex wake](docs/codex-wake.md)
+The daemon queues new direct and group message text for enrolled main Codex threads automatically. Start Parler in the same user environment as Codex, with a compatible `codex` on `PATH`. Codex's native queue wakes the owning idle thread. After handling an inline message, use `parler ack --inline-ref REF`. [Automatic Codex wake](docs/codex-wake.md)
 
 ## Same-host operation without Tailscale
 

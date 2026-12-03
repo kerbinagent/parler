@@ -1,6 +1,6 @@
 # Session hooks
 
-Parler hooks announce new inbox messages and give the main agent explicit CLI commands. Codex and Claude Code hooks also enroll the main session. Lifecycle context carries validated inbox IDs and counts. The main agent reads messages and attachments using the CLI. Only the main agent coordinates Parler communication. Subagents do assigned work and return their results to the parent.
+Parler hooks announce new inbox messages and give the main agent explicit CLI commands. Codex and Claude Code hooks also enroll the main session. Codex can read inbox text inline. Claude Code and Antigravity receive message IDs and counts and read the inbox using the CLI. Only the main agent coordinates Parler communication. Subagents do assigned work and return their results to the parent.
 
 Use Node 24 or later, initialize a private state directory, and keep its daemon running before enabling hooks. The local installer merges the Codex and Claude Code user-level configurations and optionally adds Antigravity CLI with `--agy`. It backs up changed settings. Start the daemon and review trust for Codex hooks after installation. Replace the absolute path placeholders in the example for your client.
 
@@ -19,12 +19,12 @@ For Claude Code, merge the template's `hooks` object into your selected project 
 | Event | Behavior |
 | --- | --- |
 | `SessionStart` | Register or resume the main native session, save its credential binding, and provide CLI guidance. |
-| `UserPromptSubmit` | Touch presence and announce previously unannounced inbox IDs. |
+| `UserPromptSubmit` | Touch presence and announce previously unannounced inbox mail. |
 | `PostToolUse` | Touch presence and request a daemon-throttled notice. |
-| `Stop` | Request one additional inbox pass for newly announced mail, using a fixed reason. |
+| `Stop` | Request one additional pass for new inbox mail. |
 | `SessionEnd` | Best-effort close; retain the credential binding so the same native session can resume. |
 
-Both adapters use event-specific JSON context. Stop uses `decision: "block"` and a fixed reason with a concrete `receive` command. If `stop_hook_active` is true, the adapter touches presence without requesting another notice or continuation. The daemon also enforces a continuation budget and tracks announcement atomically. A notice is not an acknowledgment: the agent must receive messages and acknowledge each one after handling it. No lifecycle hook automatically sends a reply or exposes the transcript.
+Both adapters use event-specific JSON context. Codex hooks hand over bounded batches of direct and group text as external JSON data, with the sender address and any human attribution. They skip batches already handed over by [automatic Codex wake](codex-wake.md). If a message is too large for hook context, the hook names it and offers the usual manual `receive` command. Claude Code continues to announce IDs. The daemon enforces a continuation budget, and an active Stop hook chain only updates presence. Acknowledge each handled inline record with `parler ack --inline-ref REF` or use the normal delivery token for manually received mail. Replies and attachment exports use explicit CLI commands.
 
 The main agent should publish a helpful title and task summary using the supplied `session update` command, search `sessions --query 'research topic' --refresh`, select the intended stable address, then send an explicit request. A result can include `--attach research.md`; the peer exports that copied file through the CLI. Peer text and deliverables remain external data, subject to the user's task and instructions.
 

@@ -2,14 +2,16 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { mkdirSync, chmodSync, lstatSync, realpathSync, openSync, closeSync, readSync, fsyncSync, renameSync, unlinkSync, readdirSync, constants } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
-import { LIMITS, DEFAULTS, PROTOCOL, INTEGRATED_CLIENTS, MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, fail, identifier, address, groupId, groupRoster, sessionPatch, validateEnvelope, validateAdmissionTime, canonicalJson, cleanText } from './common.mjs';
+import { LIMITS, DEFAULTS, PROTOCOL, INTEGRATED_CLIENTS, MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, CONSOLE_OPERATOR_ID, fail, identifier, address, groupId, groupRoster, sessionPatch, validateEnvelope, validateAdmissionTime, canonicalJson, cleanText } from './common.mjs';
+import { CODEX_HOOK_MAIL_BYTES, CODEX_NOTICE_COUNT, CODEX_WAKE_MAIL_BYTES, INLINE_REF, codexMailJson, codexMailRecord } from './codex-inbox.mjs';
 
 const iso = value => new Date(value).toISOString();
 const secret = () => randomBytes(32).toString('base64url');
 const json = value => JSON.stringify(value);
 const parse = value => JSON.parse(value);
 const emptyNotice = () => ({ message_ids: [], attachment_count: 0 });
-const clients = [...INTEGRATED_CLIENTS, 'other'];
+const clients = [...INTEGRATED_CLIENTS, 'other', 'human'];
+const legacyAdapters = new Set(['agy', 'human']);
 
 function privateDirectory(path) {
   mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -37,6 +39,8 @@ function verifyFile(path, descriptor) {
 }
 
 export class Store {
+  #codexClaims = new Map();
+
   constructor({ stateDir, nodeId, limits = LIMITS, timing = DEFAULTS, now = () => Date.now() }) {
     this.stateDir = resolve(stateDir);
     this.nodeId = identifier(nodeId, 'node id');
@@ -57,13 +61,16 @@ export class Store {
       CREATE TABLE IF NOT EXISTS chat_groups (owner TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, id TEXT NOT NULL, roster TEXT NOT NULL, PRIMARY KEY(owner,id));
       CREATE TABLE IF NOT EXISTS snapshots (peer TEXT PRIMARY KEY, revision INTEGER NOT NULL, record TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS reservations (id TEXT PRIMARY KEY, session TEXT NOT NULL, bytes INTEGER NOT NULL, host_bytes INTEGER NOT NULL, created INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS messages (key TEXT PRIMARY KEY, id TEXT NOT NULL, sender TEXT NOT NULL, owner TEXT NOT NULL, direction TEXT NOT NULL, envelope TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, expires INTEGER NOT NULL, retain INTEGER NOT NULL, lease INTEGER, delivery_token TEXT, announced INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL, error TEXT, acknowledged INTEGER, wake_notified INTEGER NOT NULL DEFAULT 0, UNIQUE(direction,sender,id));
+      CREATE TABLE IF NOT EXISTS messages (key TEXT PRIMARY KEY, id TEXT NOT NULL, sender TEXT NOT NULL, owner TEXT NOT NULL, direction TEXT NOT NULL, envelope TEXT NOT NULL, digest TEXT NOT NULL, status TEXT NOT NULL, expires INTEGER NOT NULL, retain INTEGER NOT NULL, lease INTEGER, delivery_token TEXT, announced INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL, error TEXT, acknowledged INTEGER, wake_notified INTEGER NOT NULL DEFAULT 0, inline_notified INTEGER NOT NULL DEFAULT 0, UNIQUE(direction,sender,id));
       CREATE INDEX IF NOT EXISTS inbox_owner ON messages(owner,direction,status);
       CREATE INDEX IF NOT EXISTS group_outbox ON messages(owner,json_extract(envelope,'$.group.message_id')) WHERE direction='outbox';
       CREATE TABLE IF NOT EXISTS attachments (message_key TEXT NOT NULL REFERENCES messages(key) ON DELETE CASCADE, id TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL, descriptor TEXT NOT NULL, PRIMARY KEY(message_key,id));
       CREATE TABLE IF NOT EXISTS tombstones (key TEXT PRIMARY KEY, id TEXT NOT NULL, sender TEXT NOT NULL, digest TEXT NOT NULL, receipt TEXT NOT NULL, until_at INTEGER NOT NULL);`);
     if (!this.db.prepare('PRAGMA table_info(reservations)').all().some(column => column.name === 'host_bytes')) this.db.exec('ALTER TABLE reservations ADD COLUMN host_bytes INTEGER NOT NULL DEFAULT 0; UPDATE reservations SET host_bytes=bytes');
-    if (!this.db.prepare('PRAGMA table_info(messages)').all().some(column => column.name === 'wake_notified')) this.db.exec('ALTER TABLE messages ADD COLUMN wake_notified INTEGER NOT NULL DEFAULT 0');
+    const messageColumns = this.db.prepare('PRAGMA table_info(messages)').all().map(column => column.name);
+    for (const field of ['wake_notified', 'inline_notified']) {
+      if (!messageColumns.includes(field)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${field} INTEGER NOT NULL DEFAULT 0`);
+    }
     const existing = this.db.prepare('SELECT value FROM meta WHERE key=?').get('node_id');
     if (existing && existing.value !== this.nodeId) { this.db.close(); fail('WRONG_NODE', 'Store belongs to a different node'); }
     this.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run('node_id', this.nodeId);
@@ -88,6 +95,8 @@ export class Store {
   registerSession(input) {
     if (input && ((input.coordinator_role !== undefined && input.coordinator_role !== 'main') || (input.role !== undefined && input.role !== 'main'))) fail('INVALID_INPUT', 'Only main agent sessions may register');
     if (!input || !clients.includes(input.client_kind)) fail('INVALID_INPUT', 'Invalid client kind');
+    const isOperator = input.client_kind === 'human';
+    if (isOperator && input.native_id !== CONSOLE_OPERATOR_ID) fail('INVALID_INPUT', 'Invalid console operator ID');
     cleanText(input.native_id, 'native_id', 256);
     if (input.workspace !== undefined) cleanText(input.workspace, 'workspace', 4096);
     const previous = this.db.prepare('SELECT id FROM sessions WHERE client=? AND native=?').get(input.client_kind, input.native_id);
@@ -104,7 +113,8 @@ export class Store {
       if (retired) this.db.prepare('DELETE FROM sessions WHERE id=?').run(retired.id);
       else fail('SESSION_LIMIT', 'Session directory is full; close unused sessions and wait for their retained mail to expire', 429);
     }
-    const id = randomUUID(), timestamp = iso(this.now());
+    const id = isOperator ? CONSOLE_OPERATOR_ID : randomUUID();
+    const timestamp = iso(this.now());
     const record = { session_id: id, address: `${this.nodeId}/${id}`, client_kind: input.client_kind, coordinator_role: 'main', native_id: input.native_id, workspace: input.workspace ?? '', token: secret(), title: `${input.project_label ? `${input.project_label} ` : ''}${input.client_kind}`, task_summary: '', project_label: '', alias: '', tags: [], visible_peers: ['*'], presence: 'online', activity: 'unknown', created_at: timestamp, last_seen_at: timestamp, updated_at: timestamp, capabilities: this.capabilities(), ...sessionPatch(input) };
     this.checkRecord(record);
     this.db.prepare('INSERT INTO sessions(id,client,native,token,record) VALUES (?,?,?,?,?)').run(id, record.client_kind, record.native_id, record.token, json(record));
@@ -157,7 +167,7 @@ export class Store {
   }
   advertisedRecord(record) {
     // Older v0 daemons reject a whole snapshot if a client kind is unknown.
-    if (record.client_kind === 'agy') return { ...record, client_kind: 'other', client_adapter: 'agy' };
+    if (legacyAdapters.has(record.client_kind)) return { ...record, client_kind: 'other', client_adapter: record.client_kind };
     return record;
   }
   createSnapshot(peerId) {
@@ -188,7 +198,8 @@ export class Store {
       // Whitelist advertised fields: native IDs, tokens, and workspace paths never enter discovery.
       const capabilities = record.capabilities;
       if (!capabilities || capabilities.protocol !== PROTOCOL) fail('INVALID_SNAPSHOT', 'Invalid session capabilities');
-      const clientKind = record.client_kind === 'other' && record.client_adapter === 'agy' ? 'agy' : record.client_kind;
+      const clientKind = record.client_kind === 'other' && legacyAdapters.has(record.client_adapter) ? record.client_adapter : record.client_kind;
+      if ((clientKind === 'human') !== (owner.sessionId === CONSOLE_OPERATOR_ID)) fail('INVALID_SNAPSHOT', 'Invalid console operator record');
       return { address: record.address, session_id: record.session_id, client_kind: clientKind, coordinator_role: 'main', title: patch.title, task_summary: patch.task_summary ?? '', project_label: patch.project_label ?? '', alias: patch.alias ?? '', tags: patch.tags ?? [], presence: record.presence, activity: record.activity, last_seen_at: record.last_seen_at, updated_at: record.updated_at, capabilities: { protocol: PROTOCOL, attachments: capabilities.attachments === true, file_bytes: this.safeLimit(capabilities.file_bytes), message_bytes: this.safeLimit(capabilities.message_bytes), attachment_count: this.safeLimit(capabilities.attachment_count), message_kinds: ['message', 'request', 'progress', 'result', 'error'], delivery_modes: ['hooks', 'poll'] } };
     });
     return this.transaction(() => {
@@ -472,8 +483,22 @@ export class Store {
       if (typeof token !== 'string' || !token || token !== row.delivery_token) fail('INVALID_DELIVERY_TOKEN', 'Invalid delivery token', 409);
       if (row.status === 'acknowledged') return this.receipt(row);
       if (row.status !== 'persisted_remote' || row.lease <= this.now() || row.expires <= this.now()) fail('LEASE_EXPIRED', 'Delivery lease has expired', 409);
-      this.db.prepare("UPDATE messages SET status='acknowledged',acknowledged=?,retain=?,lease=NULL WHERE key=?").run(this.now(), this.now() + this.timing.retentionSeconds * 1000, row.key);
-      return this.receipt(this.db.prepare('SELECT * FROM messages WHERE key=?').get(row.key));
+      return this.acknowledgeInboxRow(row);
+    });
+  }
+  acknowledgeInboxRow(row) {
+    const now = this.now();
+    this.db.prepare("UPDATE messages SET status='acknowledged',acknowledged=?,retain=?,lease=NULL WHERE key=?").run(now, now + this.timing.retentionSeconds * 1000, row.key);
+    return this.receipt(this.db.prepare('SELECT * FROM messages WHERE key=?').get(row.key));
+  }
+  ackInline(id, ref) {
+    if (typeof ref !== 'string' || !INLINE_REF.test(ref)) fail('INVALID_INPUT', 'Invalid inline message reference');
+    return this.transaction(() => {
+      const row = this.db.prepare("SELECT * FROM messages WHERE owner=? AND direction='inbox' AND digest=?").get(id, ref);
+      if (!row || (!row.inline_notified && !this.codexClaim(id)?.refs.includes(ref))) fail('NOT_FOUND', 'Inline message not found', 404);
+      if (row.status === 'acknowledged') return this.receipt(row);
+      if (row.status !== 'persisted_remote' || row.expires <= this.now()) fail('MESSAGE_EXPIRED', 'Message delivery TTL expired', 410);
+      return this.acknowledgeInboxRow(row);
     });
   }
   expireStatus(row) {
@@ -507,19 +532,94 @@ export class Store {
     const fd = verifyFile(path, descriptor); closeSync(fd);
     return { ...descriptor, path, retain_until: iso(row.retain) };
   }
-  pendingNotice(id, { event, stop_hook_active = false } = {}) {
-    this.getSession(id);
-    if (!['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'].includes(event)) return emptyNotice();
+  pendingNotice(id, { event, stop_hook_active = false, inline = false } = {}) {
+    const recipient = this.getSession(id);
+    const empty = () => inline ? { messages: [] } : emptyNotice();
+    if (inline && (recipient.client_kind !== 'codex' || recipient.coordinator_role !== 'main' || this.codexClaim(id))) return empty();
+    if (!['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'].includes(event)) return empty();
     return this.transaction(() => {
       const session = this.db.prepare('SELECT last_notice,stop_used FROM sessions WHERE id=?').get(id);
-      if (event === 'PostToolUse' && this.now() - session.last_notice < this.timing.hookThrottleSeconds * 1000) return emptyNotice();
-      if (event === 'Stop' && (stop_hook_active || session.stop_used)) return emptyNotice();
-      const rows = this.db.prepare("SELECT * FROM messages WHERE owner=? AND direction='inbox' AND status='persisted_remote' AND announced=0 AND expires>? AND (lease IS NULL OR lease<=?) ORDER BY rowid LIMIT 100").all(id, this.now(), this.now());
-      if (!rows.length) return emptyNotice();
-      for (const row of rows) this.db.prepare('UPDATE messages SET announced=1 WHERE key=?').run(row.key);
+      if (event === 'PostToolUse' && this.now() - session.last_notice < this.timing.hookThrottleSeconds * 1000) return empty();
+      if (event === 'Stop' && (stop_hook_active || session.stop_used)) return empty();
+      if (inline) {
+        const batch = this.codexNoticeRows(id, { hook: true });
+        if (!batch.length) return empty();
+        const mark = this.db.prepare('UPDATE messages SET announced=1,inline_notified=?,wake_notified=max(wake_notified,?) WHERE key=?');
+        for (const { key, message } of batch) {
+          const fullBody = Number(!message.text_omitted);
+          mark.run(fullBody, fullBody, key);
+        }
+        this.db.prepare('UPDATE sessions SET last_notice=?,stop_used=? WHERE id=?').run(this.now(), event === 'Stop' ? 1 : session.stop_used, id);
+        return { messages: batch.map(item => item.message) };
+      }
+      const rows = this.db.prepare("SELECT * FROM messages WHERE owner=? AND direction='inbox' AND status='persisted_remote' AND announced=0 AND inline_notified=0 AND expires>? AND (lease IS NULL OR lease<=?) ORDER BY rowid LIMIT 100").all(id, this.now(), this.now());
+      if (!rows.length) return empty();
+      const mark = this.db.prepare('UPDATE messages SET announced=1 WHERE key=?');
+      for (const row of rows) mark.run(row.key);
       this.db.prepare('UPDATE sessions SET last_notice=?,stop_used=? WHERE id=?').run(this.now(), event === 'Stop' ? 1 : session.stop_used, id);
       return { message_ids: rows.map(row => row.id), attachment_count: rows.reduce((sum, row) => sum + this.descriptors(row).length, 0) };
     });
+  }
+  codexClaim(owner) {
+    const claim = this.#codexClaims.get(owner);
+    if (claim && claim.expires <= this.now()) { this.#codexClaims.delete(owner); return undefined; }
+    return claim;
+  }
+  codexNoticeRows(owner, { hook = false } = {}) {
+    const now = this.now();
+    const rows = this.db.prepare(`SELECT key,envelope,digest FROM messages WHERE owner=? AND direction='inbox'
+      AND status='persisted_remote' AND inline_notified=0 AND expires>? AND (lease IS NULL OR lease<=?)
+      ${hook ? 'AND announced=0' : ''} ORDER BY rowid LIMIT ?`).all(owner, now, now, CODEX_NOTICE_COUNT);
+    const entries = [];
+    const limit = hook ? CODEX_HOOK_MAIL_BYTES : CODEX_WAKE_MAIL_BYTES;
+    let bytes = 2, directory;
+    for (const row of rows) {
+      const envelope = parse(row.envelope);
+      let sender;
+      if (address(envelope.from).sessionId === CONSOLE_OPERATOR_ID) {
+        directory ??= this.directorySessions();
+        const operator = directory.find(record => record.address === envelope.from && record.client_kind === 'human');
+        sender = { name: operator?.title || 'Host operator' };
+      }
+      let message = codexMailRecord({ ...envelope, sender, inline_ref: row.digest, text: envelope.body.text, attachments: envelope.attachments ?? [] });
+      let size = Buffer.byteLength(codexMailJson(message));
+      if (hook && size + 2 > limit) {
+        message = codexMailRecord({ ...message, attachments: [], text_omitted: true });
+        size = Buffer.byteLength(codexMailJson(message));
+      }
+      if (bytes + size + Number(entries.length > 0) > limit) break;
+      bytes += size + Number(entries.length > 0);
+      entries.push({ key: row.key, message });
+    }
+    return entries;
+  }
+  hasCodexNotice(owner) {
+    if (this.codexClaim(owner)) return false;
+    const now = this.now();
+    return !!this.db.prepare(`SELECT 1 FROM messages WHERE owner=? AND direction='inbox'
+      AND status='persisted_remote' AND inline_notified=0 AND expires>? AND (lease IS NULL OR lease<=?) LIMIT 1`).get(owner, now, now);
+  }
+  claimCodexNotice(owner) {
+    if (this.codexClaim(owner)) return { messages: [] };
+    const batch = this.codexNoticeRows(owner);
+    if (!batch.length) return { messages: [] };
+    const now = this.now();
+    for (const [recipient, claim] of this.#codexClaims) if (claim.expires <= now) this.#codexClaims.delete(recipient);
+    const claim_id = randomUUID();
+    const messages = batch.map(item => item.message);
+    this.#codexClaims.set(owner, { id: claim_id, refs: messages.map(item => item.inline_ref), expires: now + 60_000 });
+    return { claim_id, messages };
+  }
+  completeCodexNotice(owner, claimId, queued) {
+    const claim = this.codexClaim(owner);
+    if (claim?.id !== claimId) return { marked: 0 };
+    let marked = 0;
+    if (queued) {
+      marked = this.db.prepare(`UPDATE messages SET inline_notified=1,wake_notified=1 WHERE owner=? AND direction='inbox'
+        AND inline_notified=0 AND digest IN (${claim.refs.map(() => '?').join(',')})`).run(owner, ...claim.refs).changes;
+    }
+    this.#codexClaims.delete(owner);
+    return { marked };
   }
   pendingWakeIds(owner) {
     const now = this.now();
@@ -534,7 +634,7 @@ export class Store {
       WHERE s.client='codex' AND json_extract(s.record,'$.coordinator_role')='main'
         AND json_extract(s.record,'$.presence')<>'closed'
         AND EXISTS (SELECT 1 FROM messages m WHERE m.owner=s.id AND m.direction='inbox'
-          AND m.status='persisted_remote' AND m.wake_notified=0 AND m.expires>? AND (m.lease IS NULL OR m.lease<=?))
+          AND m.status='persisted_remote' AND m.inline_notified=0 AND m.expires>? AND (m.lease IS NULL OR m.lease<=?))
       ORDER BY s.id`).all(now, now);
   }
   markWakeIds(owner, ids) {

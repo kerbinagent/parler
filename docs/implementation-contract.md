@@ -4,7 +4,7 @@ Implementation uses dependency-free ESM on Node 24+, `node:sqlite`, local Unix-s
 
 ## Storage (`src/store.mjs`)
 
-Export `Store`, constructed with `{ stateDir, nodeId, limits = LIMITS, now = () => Date.now() }`. It owns `stateDir/store.sqlite`, `stateDir/blobs`, and `stateDir/staging`. Methods are synchronous unless explicitly stated otherwise. Session IDs are UUIDs; public session records have `address`, `session_id`, `client_kind`, title/task/project/tags, presence/activity/timestamps/capabilities. `token`, `native_id`, and `workspace` are local only.
+Export `Store`, constructed with `{ stateDir, nodeId, limits = LIMITS, now = () => Date.now() }`. It owns `stateDir/store.sqlite`, `stateDir/blobs`, and `stateDir/staging`. Methods are synchronous unless explicitly stated otherwise. Agents receive UUID session IDs. The host's authenticated browser operator uses the reserved `console-operator` ID. Public session records have `address`, `session_id`, `client_kind`, title/task/project/tags, presence/activity/timestamps/capabilities. `token`, `native_id`, and `workspace` are local only.
 
 - `registerSession({client_kind,native_id,workspace, ...sessionPatch})` returns a local record including `token`; native-kind/id registration is idempotent.
 - `authenticateSession(token)` returns its local record or throws 401.
@@ -22,8 +22,8 @@ Export `Store`, constructed with `{ stateDir, nodeId, limits = LIMITS, now = () 
 - `messageStatus(sessionId,messageId)` returns local message or group send status and attachment metadata. Group send status includes each member's delivery status.
 - `getReceipt(peerId,messageId)` returns inbox receipt only for messages sent by that peer.
 - `attachment(sessionId,messageId,attachmentId)` returns authorized descriptor plus daemon-local blob `path`, integrity checked. No filesystem paths go in normal network JSON.
-- `pendingNotice(sessionId,{event,stop_hook_active=false})` atomically marks previously unannounced pending IDs and returns `{message_ids,attachment_count}`. PostToolUse notifications throttled; Stop no more than one continuation per active hook chain. Notices contain no message text.
-- `listCodexWakeSessions()` finds open main Codex sessions with unmarked, receivable inbox mail. `pendingWakeIds(sessionId)` returns opaque IDs, and `markWakeIds(sessionId,ids)` records that Codex accepted a notice. The hook announcement and receive lease are independent of the wake marker.
+- `pendingNotice(sessionId,{event,stop_hook_active=false,inline=false})` announces pending mail. A Codex hook can request bounded inline text and acknowledgment references. ID-only notices return `{message_ids,attachment_count}`. The daemon throttles PostToolUse notifications and allows one Stop continuation per active hook chain.
+- `listCodexWakeSessions()` finds open main Codex sessions with receivable inbox mail awaiting inline delivery. `claimCodexNotice` excludes concurrent hook delivery of that batch. `completeCodexNotice` records successful queueing and releases the claim. `ackInline` acknowledges mail by reference within the authenticated session.
 - `dueOutbox(limit=20)` returns complete envelopes with `attempts`, `next_attempt_at`, and `status`; queued/retry and persisted_remote records needing receipt reconciliation are included.
 - `setDeliveryResult(messageId,{status,error?,retryAt?})` updates own outbox, including attempts/backoff and acknowledgment retention.
 - `maintenance()` expires messages, expires delivery leases, cleans orphaned/stale staging and unreferenced blobs after retention. `close()` closes DB.
@@ -41,7 +41,7 @@ Unix socket at `stateDir/daemon.sock`. CLI reads `stateDir/admin.token` for admi
 
 Admin token routes:
 - `GET /local/info`: public node info `{node_id,label,endpoint,certificate,limits,version}`.
-- `POST /local/ui/token` issues a short-lived browser sign-in code for the loopback console.
+- `POST /local/ui/token` returns the reusable sign-in code for the loopback console. `POST /local/ui/token/rotate` replaces the code and revokes existing browser sessions.
 - `POST /local/sessions/register`: native registration input; returns local session including token/workspace.
 - `POST /local/peers/export`: `{for_node_id}` returns private invitation `{node_id,label,endpoint,certificate,for_node_id,token}`. Save to file 0600, do not print token.
 - `POST /local/peers/import`: invitation object; returns public peer info without token.
@@ -60,18 +60,21 @@ Session Bearer token routes:
 - `POST /local/messages/:id/ack`: `{delivery_token}`.
 - `GET /local/messages/:id/attachments`: authorized manifest/retention.
 - `GET /local/messages/:id/attachments/:attachmentId`: verified raw bytes (export via CLI).
-- `POST /local/notices`: `{event,stop_hook_active}` returns IDs/count only.
-- `GET /local/notices` and `POST /local/notices/wake` list or mark `{wake_ids: [...]}` for the explicit socket watcher when automatic wake is disabled on the host.
+- `POST /local/notices`: `{event,stop_hook_active,inline}` supplies either IDs and a count or bounded Codex inbox content.
+- `POST /local/messages/inline-ack`: `{inline_ref}` acknowledges an inline Codex delivery.
+- `GET /local/notices/codex`, `POST /local/notices/codex/claim`, and `POST /local/notices/codex/complete` serve the explicit socket watcher when automatic wake is disabled. Older watchers can use `GET /local/notices` and `POST /local/notices/wake` for ID-only notices.
 
 ## CLI (`src/cli.mjs`, `src/local-client.mjs`, `bin/parler.mjs`)
 
 Root options `--state` (or PARLER_STATE, default `.parler`), `--session`, `--client`, `--format json` may appear before/after subcommand. `--session` accepts address or native ID; session bindings under `stateDir/bindings` store 0600 JSON records. Resolve explicit binding, PARLER_SESSION, CODEX_THREAD_ID for Codex, CLAUDE_SESSION_ID for Claude Code, ANTIGRAVITY_CONVERSATION_ID for Antigravity CLI, or exactly one binding. Reject ambiguity. Never print tokens. CLI copies sender file bytes through multipart local API, not daemon-side arbitrary path opening. Full envelope input can be `--json FILE` or JSON stdin; `--text` convenience supports UTF-8 text. Attachment export uses session workspace as allowed root, rejects traversal/symlink/overwrite, and writes exclusively with current process permissions.
 
-Run `parler --help` for command syntax. `parler ui` displays a new console sign-in link on the operator's terminal. Codex idle wake runs in the daemon by default. [Automatic Codex wake](codex-wake.md)
+Run `parler --help` for command syntax. `parler ui` displays the reusable console sign-in link on an interactive terminal. `parler ui --link` explicitly writes it to stdout. Codex idle wake runs in the daemon by default. [Automatic Codex wake](codex-wake.md)
 
 ## Loopback console
 
-The browser server binds `127.0.0.1` on an OS-assigned port. `POST /api/login` exchanges one sign-in code for an origin-scoped browser session. `GET /api/overview` shows the host's known sessions and conversations, and `GET /api/conversations/:id` pages through retained messages. API reads use the browser session and leave mailbox leases and acknowledgments untouched.
+The browser server binds `127.0.0.1` on an OS-assigned port. `POST /api/login` exchanges the daemon's reusable sign-in code for an origin-scoped browser session. `GET /api/overview` shows known sessions and conversations, and `GET /api/conversations/:id` pages through retained messages. API reads leave mailbox leases and acknowledgments untouched. Authenticated, same-origin `POST /api/groups/join` accepts `{group_id}` and `POST /api/messages` accepts `{to,text}` or `{group_id,text}`. The daemon assigns the operator as sender and uses normal delivery and membership checks. A local operator can join any managed room hosted by that daemon.
+
+For unrestricted two-way pairings, `GET /v0/console/groups` lists the paired authority's managed rooms and `GET /v0/console/groups/:id` reads a page of its retained group messages. The browser combines those messages with local copies by sender and logical message ID. The endpoints serve group history to paired daemons over the authenticated private transport.
 
 CLI/init invokes root `initState({stateDir,label,listen,port})` from config.mjs. `daemon` invokes `startDaemon({stateDir,workerIntervalMs})` from daemon.mjs. startDaemon returns `{close,networkAddress,socketPath}` and keeps services alive. Main daemon wrapper handles signals.
 

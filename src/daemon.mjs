@@ -4,13 +4,14 @@ import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
 import { createReadStream, existsSync, readFileSync, unlinkSync, chmodSync, writeFileSync, openSync, closeSync } from 'node:fs';
 import { promises as fs } from 'node:fs';
+import { userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
-import { AppError, PROTOCOL, VERSION, MAX_RECEIVE_WAIT_SECONDS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, address, identifier, equalSecret, cleanText, groupRoster, canonicalJson, sessionPatch, validateEnvelope, validateAdmissionTime, attachmentManifest, privateEndpoint, fail } from './common.mjs';
+import { AppError, PROTOCOL, VERSION, CONSOLE_OPERATOR_ID, MAX_RECEIVE_WAIT_SECONDS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, address, identifier, equalSecret, cleanText, groupRoster, canonicalJson, sessionPatch, validateEnvelope, validateAdmissionTime, attachmentManifest, privateEndpoint, fail } from './common.mjs';
 import { loadConfig, saveConfig, privateDirectory, endpointFor, validateCertificate } from './config.mjs';
 import { Store } from './store.mjs';
 import { Groups } from './groups.mjs';
 import { createCodexWakeWorker } from './codex-auto-wake.mjs';
-import { createConversationView } from './conversation-view.mjs';
+import { createConversationView, directConversationId, groupConversationId } from './conversation-view.mjs';
 import { startWebConsole } from './web-console.mjs';
 import { readJson, readMultipart, multipartBody, requestPeer as sendPeer } from './transport.mjs';
 
@@ -68,6 +69,18 @@ function positiveInt(value, fallback, max, name) {
   return number;
 }
 function permit(list, sessionId) { return !list || list.includes('*') || list.includes(sessionId); }
+function permitsConsoleHistory(peer) {
+  return Boolean(peer.token && peer.endpoint && peer.certificate && peer.incoming_token
+    && permit(peer.allowed_sources, '*') && permit(peer.allowed_destinations, '*'));
+}
+function operatorTitle() {
+  try { return cleanText(userInfo().username, 'operator name', 80).trim(); }
+  catch { return 'Host operator'; }
+}
+function consoleGroupId(value) {
+  if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) fail('INVALID_INPUT', 'Invalid group ID');
+  return value;
+}
 function peerPublic(peer) {
   return { node_id: peer.node_id, label: peer.label, endpoint: peer.endpoint, paired_incoming: !!peer.incoming_token, paired_outgoing: !!(peer.token && peer.endpoint && peer.certificate), allowed_sources: peer.allowed_sources ?? ['*'], allowed_destinations: peer.allowed_destinations ?? ['*'] };
 }
@@ -100,7 +113,7 @@ export async function startDaemon({
   try { writeFileSync(lockfd, String(process.pid)); } finally { closeSync(lockfd); }
   if (existsSync(socketPath)) unlinkSync(socketPath);
 
-  let store, groups, webConsole, wakeWorker, wakeTimer, network, local, interval;
+  let store, groups, view, webConsole, wakeWorker, wakeTimer, network, local, interval, operator;
   let closed = false, activeTick, dirty = true, lastSnapshot = 0, lastMaintenance = 0, nextListenAttempt = 0;
   const connections = new Set();
   const shutdown = new AbortController();
@@ -113,6 +126,22 @@ export async function startDaemon({
   const activeUploads = new Set();
   const inboxWaiters = new Map();
   const info = { node_id: config.node_id, label: config.label, endpoint: config.endpoint, network_mode: config.network_mode, certificate, protocol: PROTOCOL, version: VERSION, limits: config.limits, group_chat: true, managed_groups: true };
+  const operatorProfile = {
+    address: `${config.node_id}/${CONSOLE_OPERATOR_ID}`, session_id: CONSOLE_OPERATOR_ID,
+    client_kind: 'human', title: operatorTitle(),
+  };
+
+  function consoleOperator({ readOnly = false } = {}) {
+    if (operator && Date.now() - Date.parse(operator.last_seen_at) < config.timing.presenceSeconds * 500) return operator;
+    try {
+      operator = store.registerSession({ ...operatorProfile, native_id: CONSOLE_OPERATOR_ID });
+      dirty = true;
+      return operator;
+    } catch (error) {
+      if (readOnly && error instanceof AppError && error.code === 'SESSION_LIMIT') return operatorProfile;
+      throw error;
+    }
+  }
 
   function checkWake() {
     if (!closed && wakeWorker) void wakeWorker.tick().catch(() => console.error('Parler Codex wake: INTERNAL_ERROR'));
@@ -140,33 +169,43 @@ export async function startDaemon({
     return session;
   };
 
+  function reserveMessage(envelope, owner, copies = 1) {
+    const total = (envelope.attachments ?? []).reduce((sum, item) => sum + item.size_bytes, 0);
+    const reservationId = store.reserveBytes(owner.session_id, total, total, copies);
+    activeUploads.add(reservationId);
+    return reservationId;
+  }
+
+  async function prepareOutgoing(envelope, session, { idOnly = false } = {}) {
+    validateLocalInput(envelope);
+    let roster;
+    if (envelope.group_id !== undefined) {
+      const room = await findGroup(session, envelope.group_id, { memberOnly: true, idOnly });
+      roster = groupRoster(await groups.current(room, session));
+      if (roster.members.length < 2) fail('GROUP_EMPTY', 'Add a recipient before sending to this group', 409);
+      if (envelope.conversation_id !== undefined && envelope.conversation_id !== roster.id) fail('INVALID_INPUT', 'Group messages must use the group conversation ID');
+    }
+    return { roster, reservationId: reserveMessage(envelope, session, roster ? roster.members.length - 1 : 1) };
+  }
+
   async function parseUpload(request, { remotePeer, localSession } = {}) {
     let reservationId;
     let result;
     let roster;
     const reserve = async envelope => {
-      let owner = localSession;
       if (remotePeer) {
         validateEnvelope(envelope, config.limits);
         const sender = address(envelope.from), destination = address(envelope.to);
         if (sender.nodeId !== remotePeer.node_id || destination.nodeId !== config.node_id || !permit(remotePeer.allowed_sources, sender.sessionId) || !permit(remotePeer.allowed_destinations, destination.sessionId)) fail('FORBIDDEN', 'Peer does not own the allowed source or destination', 403);
         const duplicate = store.checkDuplicate('inbox', envelope);
         if (duplicate) throw new DuplicateReceipt(duplicate);
-        owner = authorizeDestination(remotePeer, envelope);
+        const owner = authorizeDestination(remotePeer, envelope);
         validateAdmissionTime(envelope, Date.now(), config.timing.maxTtlSeconds);
         await verifyGroupMember(envelope.group, owner, envelope.from);
+        reservationId = reserveMessage(envelope, owner);
       } else {
-        validateLocalInput(envelope);
-        if (envelope.group_id !== undefined) {
-          const room = await findGroup(localSession, envelope.group_id, { memberOnly: true });
-          roster = groupRoster(await groups.current(room, localSession));
-          if (roster.members.length < 2) fail('GROUP_EMPTY', 'Add a recipient before sending to this group', 409);
-          if (envelope.conversation_id !== undefined && envelope.conversation_id !== roster.id) fail('INVALID_INPUT', 'Group messages must use the group conversation ID');
-        }
+        ({ roster, reservationId } = await prepareOutgoing(envelope, localSession));
       }
-      const total = (envelope.attachments ?? []).reduce((sum, item) => sum + item.size_bytes, 0);
-      reservationId = store.reserveBytes(owner.session_id, total, total, roster ? roster.members.length - 1 : 1);
-      activeUploads.add(reservationId);
       return reservationId;
     };
     try {
@@ -296,6 +335,28 @@ export async function startDaemon({
     }
   }
 
+  async function joinConsoleGroup(input) {
+    if (Object.keys(input).length !== 1) fail('INVALID_INPUT', 'Provide a group ID');
+    const groupId = consoleGroupId(input.group_id);
+    const session = consoleOperator();
+    await findGroup(session, groupId, { idOnly: true });
+    const joined = await groups.operate(session, groupId, 'join', {}, { idOnly: true });
+    return { group_id: joined.id };
+  }
+
+  async function sendConsoleMessage(input) {
+    if (Object.keys(input).some(key => !['to', 'group_id', 'text'].includes(key)) || typeof input.text !== 'string' || !input.text.trim()) {
+      fail('INVALID_INPUT', 'Provide a destination and message text');
+    }
+    if (input.group_id !== undefined) consoleGroupId(input.group_id);
+    const session = consoleOperator();
+    if (input.to === session.address) fail('INVALID_INPUT', 'Choose another session');
+    const envelope = { to: input.to, group_id: input.group_id, kind: 'message', body: { text: input.text } };
+    const upload = await prepareOutgoing(envelope, session, { idOnly: true });
+    await commitUpload({ ...upload, envelope, stagedAttachments: [] }, 'outbox', session);
+    return { conversation_id: upload.roster ? groupConversationId(upload.roster.id) : directConversationId(session.address, envelope.to) };
+  }
+
   function discoverySnapshot(peer, maxBytes = config.limits.snapshotBytes) {
     const snapshot = store.createSnapshot(peer.node_id);
     const rooms = groups.advertisements(peer);
@@ -347,13 +408,15 @@ export async function startDaemon({
         if (!isAdmin) fail('FORBIDDEN', 'Admin credential required', 403);
         json(response, 200, { ...info, ui_url: webConsole.url, codex_wake: !!wakeWorker, storage: store.stats() }); return;
       }
-      if (route === '/local/ui/token' && method === 'POST') {
+      if ((route === '/local/ui/token' || route === '/local/ui/token/rotate') && method === 'POST') {
         if (!isAdmin) fail('FORBIDDEN', 'Admin credential required', 403);
-        json(response, 201, { url: webConsole.url, token: webConsole.issueToken() }); return;
+        const code = route.endsWith('/rotate') ? webConsole.rotateToken() : webConsole.issueToken();
+        json(response, 201, { url: webConsole.url, token: code }); return;
       }
       if (route === '/local/sessions/register' && method === 'POST') {
         if (!isAdmin) fail('FORBIDDEN', 'Admin credential required', 403);
         const input = await readJson(request, config.limits.envelopeBytes);
+        if (input.client_kind === 'human') fail('FORBIDDEN', 'The human identity is managed by the console', 403);
         if ((input.coordinator_role !== undefined && input.coordinator_role !== 'main') || (input.role !== undefined && input.role !== 'main') || input.agent_id !== undefined || input.agent_transcript_path !== undefined || input.parent_session_id !== undefined || input.is_subagent === true) fail('MAIN_SESSION_ONLY', 'Only main agent sessions may register with Parler', 403);
         const session = store.registerSession({ ...input, coordinator_role: 'main' });
         dirty = true; json(response, 201, session); return;
@@ -463,7 +526,25 @@ export async function startDaemon({
       if (route === '/local/notices' && method === 'POST') {
         const input = await readJson(request, config.limits.envelopeBytes);
         if (!ALLOWED_EVENTS.has(input.event)) fail('INVALID_INPUT', 'Unsupported lifecycle event');
-        json(response, 200, store.pendingNotice(id, { event: input.event, stop_hook_active: !!input.stop_hook_active })); return;
+        json(response, 200, store.pendingNotice(id, { event: input.event, stop_hook_active: !!input.stop_hook_active, inline: input.inline === true })); return;
+      }
+      if (route === '/local/messages/inline-ack' && method === 'POST') {
+        if (session.client_kind !== 'codex') fail('FORBIDDEN', 'Codex session credential required', 403);
+        const input = await readJson(request, config.limits.envelopeBytes);
+        json(response, 200, store.ackInline(id, input.inline_ref)); return;
+      }
+      if ((route === '/local/notices/codex' && method === 'GET') ||
+          (['/local/notices/codex/claim', '/local/notices/codex/complete'].includes(route) && method === 'POST')) {
+        if (session.client_kind !== 'codex') fail('FORBIDDEN', 'Codex session credential required', 403);
+        if (wakeWorker) fail('CODEX_WAKE_AUTOMATIC', 'The daemon already handles Codex idle wake', 409);
+        if (route === '/local/notices/codex/complete') {
+          const input = await readJson(request, config.limits.envelopeBytes);
+          if (typeof input.queued !== 'boolean') fail('INVALID_INPUT', 'A Codex notice outcome is required');
+          json(response, 200, store.completeCodexNotice(id, identifier(input.claim_id, 'claim id'), input.queued)); return;
+        }
+        if (session.presence === 'closed' || session.closed) fail('SESSION_CLOSED', 'Resume session to enable Codex wake notices', 410);
+        if (method === 'GET') { json(response, 200, { pending: store.hasCodexNotice(id) }); return; }
+        json(response, 200, store.claimCodexNotice(id)); return;
       }
       if ((route === '/local/notices' && method === 'GET') || (route === '/local/notices/wake' && method === 'POST')) {
         if (session.client_kind !== 'codex') fail('FORBIDDEN', 'Codex session credential required', 403);
@@ -517,6 +598,12 @@ export async function startDaemon({
         const snapshot = await readJson(request, GROUP_SNAPSHOT_BYTES);
         if (snapshot.node_id !== peer.node_id) fail('INVALID_SNAPSHOT', 'Invalid group snapshot owner');
         json(response, 200, groups.applyAdvertisements(peer, snapshot.revision, snapshot.groups)); return;
+      }
+      if (method === 'GET' && (route === '/v0/console/groups' || route.startsWith('/v0/console/groups/'))) {
+        if (!permitsConsoleHistory(peer)) fail('FORBIDDEN', 'Group history requires an unrestricted two-way pairing', 403);
+        if (route === '/v0/console/groups') json(response, 200, view.peerOverview());
+        else json(response, 200, view.peerConversation(consoleGroupId(route.slice('/v0/console/groups/'.length)), url.searchParams.get('before') ?? undefined));
+        return;
       }
       const groupRoute = /^\/v0\/groups\/([A-Za-z0-9_-]+)(?:\/([a-z]+))?$/.exec(route);
       if (groupRoute) {
@@ -669,7 +756,12 @@ export async function startDaemon({
   try {
     store = new Store({ stateDir, nodeId: config.node_id, limits: config.limits, timing: config.timing });
     groups = new Groups({ store, nodeId: config.node_id, requestPeer, peerFor: id => peerMap.get(id), onChange: () => { dirty = true; } });
-    webConsole = await startWebConsole(createConversationView({ store, groups, label: config.label, peerLabel: id => peerMap.get(id)?.label }));
+    view = createConversationView({ store, groups, label: config.label, peerLabel: id => peerMap.get(id)?.label,
+      requestPeer, consolePeers: () => [...peerMap.values()].filter(permitsConsoleHistory),
+    });
+    webConsole = await startWebConsole({ overview: () => view.overview(consoleOperator({ readOnly: true })),
+      conversation: view.conversation, joinGroup: joinConsoleGroup, sendMessage: sendConsoleMessage, envelopeBytes: config.limits.envelopeBytes,
+    });
     if (codexWake) wakeWorker = createCodexWakeWorker({ stateDir, store, command: codexCommand });
     network = https.createServer({ key: readFileSync(join(stateDir, 'private.key')), cert: info.certificate, minVersion: 'TLSv1.2', maxHeaderSize: 16384 }, networkHandler);
     local = http.createServer({ maxHeaderSize: 16384 }, localHandler);

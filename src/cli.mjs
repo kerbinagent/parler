@@ -3,13 +3,13 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { AppError, INTEGRATED_CLIENTS, LIMITS, MAX_RECEIVE_WAIT_SECONDS, attachmentManifest, filename, identifier } from './common.mjs';
 import { localRequest, saveBinding, resolveBinding, adminToken } from './local-client.mjs';
-import { showConsoleLogin } from './console-terminal.mjs';
+import { consoleLoginLink, showConsoleLogin } from './console-terminal.mjs';
 
 const valueOptions = new Set([
   'state', 'session', 'client', 'format', 'label', 'listen', 'port', 'network-mode', 'worker-interval-ms',
   'for', 'output', 'native-id', 'workspace', 'title', 'project-label', 'task-summary', 'tag', 'query',
   'client-kind', 'project', 'peer', 'to', 'kind', 'text', 'reply-to', 'conversation-id', 'ttl-seconds',
-  'attach', 'json', 'limit', 'wait-seconds', 'message', 'delivery-token', 'attachment', 'group', 'member', 'alias', 'socket',
+  'attach', 'json', 'limit', 'wait-seconds', 'message', 'delivery-token', 'inline-ref', 'attachment', 'group', 'member', 'alias', 'socket',
 ]);
 const repeatOptions = new Set(['attach', 'tag', 'member']);
 const HELP = `Parler: private session messages and attachments
@@ -18,7 +18,7 @@ Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
   init [--label NAME --listen PRIVATE_IP --port PORT --network-mode private|tailscale]
   daemon [--worker-interval-ms N]
   info
-  ui
+  ui [--link] | ui rotate [--link]
   peer export --for NODE_ID --output FILE
   peer import FILE | peer list
   session register --client ${INTEGRATED_CLIENTS.join('|')} --native-id ID
@@ -37,14 +37,14 @@ Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
        [--json FILE|-] (without --text or --json, read JSON stdin)
   receive [--limit N --wait-seconds N]
        Wait up to ${MAX_RECEIVE_WAIT_SECONDS} seconds for inbox mail (default 0). Timeout returns {"messages":[]}.
-  ack --message ID --delivery-token TOKEN
+  ack (--message ID --delivery-token TOKEN | --inline-ref REF)
   status --message ID
   attachments list --message ID
   attachments export --message ID --attachment ID --output FILE
   codex wake --session ADDRESS|NATIVE_ID --socket ABSOLUTE_PATH
 
 Root options can appear anywhere. Group selectors accept a title, personal alias, or ID.
-The browser sign-in link is displayed on the interactive terminal.
+The browser sign-in link is displayed on the interactive terminal. Pass ui --link to write it to stdout.
 Exports create files exclusively inside the registered session workspace.
 `;
 
@@ -57,7 +57,7 @@ export function parseArgs(args) {
     if (!argument.startsWith('--')) { positionals.push(argument); continue; }
     const equals = argument.indexOf('=');
     const key = argument.slice(2, equals < 0 ? undefined : equals);
-    if (key === 'help' || key === 'refresh' || key === 'open') {
+    if (key === 'help' || key === 'refresh' || key === 'open' || key === 'link') {
       if (equals >= 0) throw new AppError('INVALID_INPUT', `--${key} takes no value`);
       options[key] = true; continue;
     }
@@ -212,12 +212,20 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
       }
       case 'info': one(); result = await admin('GET', '/local/info'); break;
       case 'ui': {
-        one();
-        if (stdout.isTTY) {
-          const { url, token } = await admin('POST', '/local/ui/token', {});
+        const rotate = subcommand === 'rotate';
+        if (p.length !== (rotate ? 2 : 1)) throw new AppError('INVALID_INPUT', 'Use ui [--link] or ui rotate [--link]');
+        if (rotate || o.link || stdout.isTTY) {
+          const route = rotate ? '/local/ui/token/rotate' : '/local/ui/token';
+          const { url, token } = await admin('POST', route, {});
+          if (o.link) {
+            stdout.write(`${consoleLoginLink(url, token)}\n`);
+            return 0;
+          }
           if (showConsoleLogin(url, token, stdout)) return 0;
+          result = { ui_url: url };
+        } else {
+          result = { ui_url: (await admin('GET', '/local/info')).ui_url };
         }
-        result = { ui_url: (await admin('GET', '/local/info')).ui_url };
         break;
       }
       case 'peer': {
@@ -303,7 +311,13 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
         if (wait !== undefined) query.set('wait_seconds', wait);
         result = await request('GET', `/local/messages?${query}`, undefined, { timeoutMs: ((wait ?? 0) + 10) * 1000, maxResponseBytes: (limit ?? 20) * (LIMITS.envelopeBytes + 1024) + 1024 }); break;
       }
-      case 'ack': one(); result = await request('POST', `/local/messages/${identifier(required(o, 'message'))}/ack`, { delivery_token: required(o, 'delivery-token') }); break;
+      case 'ack':
+        one();
+        if (o['inline-ref'] !== undefined) {
+          if (o.message !== undefined || o['delivery-token'] !== undefined) throw new AppError('INVALID_INPUT', 'Use --inline-ref or --message with --delivery-token');
+          result = await request('POST', '/local/messages/inline-ack', { inline_ref: required(o, 'inline-ref') });
+        } else result = await request('POST', `/local/messages/${identifier(required(o, 'message'))}/ack`, { delivery_token: required(o, 'delivery-token') });
+        break;
       case 'status': one(); result = await request('GET', `/local/messages/${identifier(required(o, 'message'))}`); break;
       case 'attachments': {
         if (p.length !== 2) throw new AppError('INVALID_INPUT', 'Unexpected attachments command argument');

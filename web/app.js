@@ -8,13 +8,16 @@ const historyPanel = get('history-scroll');
 const historyContent = get('history');
 const details = get('details');
 const detailsToggle = get('details-toggle');
+const messageDraft = get('message-draft');
+const composer = get('composer');
 const compact = matchMedia('(max-width: 1079px)');
 const mobile = matchMedia('(max-width: 680px)');
 const sessionKey = 'parler.console.session';
+const signInInstructions = 'Paste the reusable sign-in code for this daemon.';
 const dayFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 const fullDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'full' });
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-const clients = new Map([['codex', 'Codex'], ['claude-code', 'Claude Code'], ['agy', 'Antigravity']]);
+const clients = new Map([['codex', 'Codex'], ['claude-code', 'Claude Code'], ['agy', 'Antigravity'], ['human', 'Human']]);
 const statusLabels = new Map([
   ['queued', 'Queued'], ['retry', 'Retrying'], ['persisted_remote', 'Delivered'],
   ['acknowledged', 'Acknowledged'], ['expired', 'Expired'], ['rejected', 'Rejected'],
@@ -26,8 +29,11 @@ const state = {
   token: readSession(),
   epoch: 0,
   busy: false,
+  refreshAgain: false,
   overview: null,
   sessions: new Map(),
+  directDrafts: new Map(),
+  drafts: new Map(),
   view: 'chats',
   filter: 'all',
   chatId: null,
@@ -82,6 +88,7 @@ async function request(path, { method = 'GET', body, token = state.token } = {})
 function lock(message) {
   state.epoch++;
   state.busy = false;
+  state.refreshAgain = false;
   saveSession(null);
   clearTimeout(pollTimer);
   cancelAnimationFrame(announcementFrame);
@@ -89,6 +96,11 @@ function lock(message) {
   workspace.dataset.pane = 'list';
   state.overview = null;
   state.sessions.clear();
+  state.directDrafts.clear();
+  state.drafts.clear();
+  messageDraft.value = '';
+  composer.dataset.draftKey = '';
+  get('chat-feedback').textContent = '';
   state.chatId = null;
   state.sessionId = null;
   state.thread = null;
@@ -111,7 +123,7 @@ function lock(message) {
 
 async function signIn(token) {
   if (!token) {
-    lock('Paste a one-time sign-in code from the Parler daemon.');
+    lock(signInInstructions);
     return;
   }
   get('login-submit').disabled = true;
@@ -124,7 +136,7 @@ async function signIn(token) {
     await refresh(true);
   } catch (error) {
     lock(error.status === 401 || error.status === 403
-      ? 'This code is invalid or expired. Get a fresh code from the Parler daemon.'
+      ? 'This code was rejected. Use the reusable code for this daemon.'
       : 'Could not sign in. Check that the Parler daemon is running and try again.');
   }
 }
@@ -139,6 +151,12 @@ function queueRefresh() {
   if (state.token) pollTimer = setTimeout(refresh, document.hidden ? 12000 : 3000);
 }
 
+function refreshAfterAction() {
+  clearTimeout(pollTimer);
+  if (state.busy) state.refreshAgain = true;
+  else void refresh();
+}
+
 async function refresh(initial = false) {
   if (!state.token || state.busy) return;
   const epoch = state.epoch;
@@ -149,31 +167,46 @@ async function refresh(initial = false) {
     if (!Array.isArray(payload?.sessions) || !Array.isArray(payload?.conversations)) throw new Error('Invalid overview');
     state.overview = payload;
     state.sessions = new Map(payload.sessions.map(session => [session.address, session]));
+    if (payload.operator?.address) {
+      state.sessions.set(payload.operator.address, {
+        host_label: payload.label, ...state.sessions.get(payload.operator.address), ...payload.operator,
+      });
+    }
+    for (const [address, draft] of state.directDrafts) {
+      const saved = payload.conversations.find(chat => directRecipient(chat) === address);
+      if (!saved) continue;
+      if (state.chatId === draft.id) state.chatId = saved.id;
+      state.directDrafts.delete(address);
+    }
     get('host-name').textContent = payload.label || 'Local daemon';
     get('access').hidden = true;
     workspace.hidden = false;
     setConnection(false);
-    if (!payload.conversations.some(chat => chat.id === state.chatId)) {
-      state.chatId = payload.conversations[0]?.id ?? null;
+    const chats = chatList();
+    if (!chats.some(chat => chat.id === state.chatId)) {
+      state.chatId = chats[0]?.id ?? null;
       state.thread = null;
     }
-    if (!state.sessions.has(state.sessionId)) state.sessionId = payload.sessions[0]?.address ?? null;
+    if (!state.sessions.has(state.sessionId)) state.sessionId = state.sessions.keys().next().value ?? null;
     renderDirectory();
     renderSelection();
     if (state.thread) await loadLatest(state.thread);
   } catch (error) {
     if (epoch !== state.epoch) return;
     if (error.status === 401) {
-      lock('Sign in with a fresh code from the Parler daemon.');
+      lock('Your browser session ended. Sign in with the reusable code.');
     } else if (initial && !state.overview) {
-      lock('Could not open the console. Check that the Parler daemon is running and use a fresh sign-in code.');
+      lock('Could not open the console. Check that the Parler daemon is running and sign in again.');
     } else {
       setConnection(true);
     }
   } finally {
     if (epoch === state.epoch) {
       state.busy = false;
-      queueRefresh();
+      if (state.refreshAgain) {
+        state.refreshAgain = false;
+        void refresh();
+      } else queueRefresh();
     }
   }
 }
@@ -183,12 +216,17 @@ function nameFor(address, chat) {
   return alias || state.sessions.get(address)?.title || address || 'Session';
 }
 
+function authorKind(message) {
+  return message.author_kind ?? state.sessions.get(message.from)?.client_kind;
+}
+
 function clientDisplay(session) {
   return clients.get(session?.client_kind) ?? 'Agent';
 }
 
 function presenceDisplay(session) {
   if (session?.presence === 'closed') return 'Closed';
+  if (session?.address && session.address === state.overview?.operator?.address) return 'You';
   if (session?.presence === 'stale') return 'Last seen earlier';
   if (session?.presence !== 'online') return 'Presence unknown';
   return session.activity === 'working' ? 'Working' : session.activity === 'idle' ? 'Idle' : 'Online';
@@ -230,21 +268,46 @@ function avatar(title, { identity = title, size = '', group = false, presence } 
   return result;
 }
 
+function chatList() {
+  return [...state.directDrafts.values(), ...(state.overview?.conversations ?? [])];
+}
+
+function directRecipient(chat) {
+  const address = state.overview?.operator?.address;
+  if (chat?.kind !== 'direct' || !address || !chat.members?.includes(address)) return;
+  return chat.members.find(member => member !== address);
+}
+
+function canMessage(session) {
+  const operator = state.overview?.operator;
+  return Boolean(operator?.address && session && session.address !== operator.address && session.presence !== 'closed' && session.can_message !== false);
+}
+
+function displayChatTitle(chat) {
+  const recipient = directRecipient(chat);
+  return state.sessions.get(recipient)?.title || chat.title || recipient || 'Conversation';
+}
+
 function listContent() {
   const words = search.value.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
   const sessionView = state.view === 'sessions';
-  const items = sessionView ? state.overview.sessions : state.overview.conversations;
+  const items = sessionView ? state.sessions.values() : chatList();
   const rows = [];
   for (const item of items) {
     if (!sessionView && state.filter !== 'all' && item.kind !== state.filter) continue;
     const key = sessionView ? item.address : item.id;
-    const title = item.title || (sessionView ? item.address : 'Conversation');
+    const title = sessionView ? item.title || item.address : displayChatTitle(item);
     const preview = item.last_message?.text?.trim();
     let subtitle = 'Direct chat';
     if (sessionView) {
       subtitle = clientDisplay(item) + (item.host_label ? ' · ' + item.host_label : '') + ' · ' + presenceDisplay(item);
-    } else if (item.membership === 'discoverable') subtitle = 'Discoverable group';
-    else if (preview) subtitle = nameFor(item.last_message.from, item) + ' · ' + preview;
+    } else if (item.draft) subtitle = 'New direct message';
+    else if (item.kind === 'group' && item.membership === 'discoverable') subtitle = item.operator_joined ? 'Joined group' : 'Discoverable group';
+    else if (preview) {
+      const from = item.last_message.from;
+      const humanLabel = authorKind(item.last_message) === 'human' ? ' (Human)' : '';
+      subtitle = nameFor(from, item) + humanLabel + ' · ' + preview;
+    }
     else if (item.kind === 'group') subtitle = (item.members?.length ?? 0) + ' participants';
     const extra = sessionView
       ? [item.task_summary, item.address]
@@ -267,8 +330,8 @@ function renderDirectory() {
   const sessionView = state.view === 'sessions';
   get('chats-tab').setAttribute('aria-pressed', String(!sessionView));
   get('sessions-tab').setAttribute('aria-pressed', String(sessionView));
-  get('chat-count').textContent = String(state.overview.conversations.length);
-  get('session-count').textContent = String(state.overview.sessions.length);
+  get('chat-count').textContent = String(chatList().length);
+  get('session-count').textContent = String(state.sessions.size);
   get('chat-filters').hidden = sessionView;
   const searchLabel = sessionView ? 'Search sessions' : 'Search chats';
   search.placeholder = searchLabel;
@@ -310,12 +373,12 @@ function renderDirectory() {
 }
 
 function selectedChat() {
-  return state.overview?.conversations.find(chat => chat.id === state.chatId);
+  return chatList().find(chat => chat.id === state.chatId);
 }
 
 function chatSummary(chat) {
-  if (chat.kind !== 'group') return 'Direct chat';
-  const label = chat.membership === 'discoverable' ? 'Discoverable group' : 'Group';
+  if (chat.kind !== 'group') return chat.draft ? 'New direct message' : 'Direct chat';
+  const label = chat.membership === 'discoverable' && !chat.operator_joined ? 'Discoverable group' : 'Group';
   const count = chat.members?.length ?? 0;
   return label + ' · ' + count + (count === 1 ? ' participant' : ' participants');
 }
@@ -329,19 +392,22 @@ function renderSelection() {
   get('session-profile').hidden = !selected || showingChat;
   get('content').setAttribute('aria-labelledby', selected ? 'selection-name' : 'content-title');
   if (!selected) {
+    state.thread = null;
     state.selectionKey = '';
     get('content-title').textContent = showingChat ? 'Your conversations' : 'Enrolled sessions';
     get('content-empty-caption').textContent = showingChat
-      ? 'Local conversations and discoverable groups appear here.'
+      ? 'Direct messages and groups appear here.'
       : 'The session directory updates as agents enroll with Parler.';
     updateDetails(null);
+    renderComposer(null);
     return;
   }
   const identity = showingChat ? selected.id : selected.address;
-  const title = selected.title || (showingChat ? 'Conversation' : selected.address);
+  const title = showingChat ? displayChatTitle(selected) : selected.title || selected.address;
   const subtitle = showingChat ? chatSummary(selected) : clientDisplay(selected) + ' · ' + presenceDisplay(selected);
-  const profileChats = showingChat ? [] : state.overview.conversations.filter(chat => chat.members?.includes(identity));
-  const signature = JSON.stringify([state.view, identity, title, subtitle, !showingChat && selected, profileChats.map(chat => [chat.id, chat.title])]);
+  const profileChats = showingChat ? [] : chatList().filter(chat => chat.members?.includes(identity));
+  const signature = JSON.stringify([state.view, identity, title, subtitle, !showingChat && selected,
+    !showingChat && canMessage(selected), profileChats.map(chat => [chat.id, displayChatTitle(chat)])]);
   if (state.selectionKey !== signature) {
     state.selectionKey = signature;
     get('heading-avatar').replaceChildren(avatar(title, { identity, group: selected.kind === 'group', presence: selected.presence }));
@@ -350,10 +416,12 @@ function renderSelection() {
     if (!showingChat) renderProfile(selected, profileChats);
   }
   if (showingChat && state.thread?.id !== selected.id) {
-    state.thread = { id: selected.id, messages: [], older: [], latest: [], next: null, didPage: false, loading: false, loadingEarlier: false, ready: false, newCount: 0 };
+    state.thread = { id: selected.id, draft: selected.draft, messages: [], older: [], latest: [], next: null,
+      didPage: false, loading: false, loadingEarlier: false, ready: Boolean(selected.draft), newCount: 0 };
     renderHistory(state.thread, { follow: true });
   } else if (!showingChat) state.thread = null;
   updateDetails(showingChat ? selected : null);
+  renderComposer(showingChat ? selected : null);
 }
 
 function rowForField(list, label, value, mono = false) {
@@ -372,7 +440,16 @@ function renderProfile(session, chats) {
   rowForField(fields, 'Presence', presenceDisplay(session));
   rowForField(fields, 'Host', session.host_label || (session.address.split('/')[0] === state.overview.node_id ? state.overview.label : 'Paired host'));
   rowForField(fields, 'Address', session.address, true);
-  info.append(node('h2', '', 'Session details'), fields);
+  const heading = node('div', 'profile-card-heading');
+  heading.append(node('h2', '', 'Session details'));
+  if (canMessage(session)) {
+    const message = node('button', 'button button-primary', 'Message');
+    message.type = 'button';
+    message.dataset.messageTo = session.address;
+    message.setAttribute('aria-label', 'Message ' + nameFor(session.address));
+    heading.append(message);
+  }
+  info.append(heading, fields);
   const cards = [info];
   if (session.task_summary) {
     const task = node('section', 'profile-card');
@@ -381,12 +458,12 @@ function renderProfile(session, chats) {
   }
   const active = node('section', 'profile-card');
   active.append(node('h2', '', 'Conversations'));
-  if (!chats.length) active.append(node('p', '', 'No conversations on this host.'));
+  if (!chats.length) active.append(node('p', '', 'No conversations yet.'));
   else {
     const list = node('ul', 'profile-links');
     for (const chat of chats) {
       const entry = node('li');
-      const button = node('button', 'button button-quiet profile-link', chat.title || 'Conversation');
+      const button = node('button', 'button button-quiet profile-link', displayChatTitle(chat));
       button.type = 'button';
       button.dataset.chat = chat.id;
       entry.append(button);
@@ -415,11 +492,11 @@ function updateDetails(chat) {
     return { member, name: nameFor(member, chat), presence: session?.presence,
       detail: session ? clientDisplay(session) + ' · ' + presenceDisplay(session) : 'Session' };
   });
-  const signature = JSON.stringify([chat.id, chat.title, chat.kind, chat.message_count, members]);
+  const title = displayChatTitle(chat);
+  const signature = JSON.stringify([chat.id, title, chat.kind, chat.message_count, members]);
   if (signature === state.detailsKey) return;
   state.detailsKey = signature;
   get('details-title').textContent = chat.kind === 'group' ? 'Group details' : 'Chat details';
-  const title = chat.title || 'Conversation';
   const summary = node('section', 'detail-summary');
   summary.append(avatar(title, { identity: chat.id, size: 'large', group: chat.kind === 'group' }), node('h3', '', title));
   if (Number.isSafeInteger(chat.message_count)) {
@@ -437,8 +514,177 @@ function updateDetails(chat) {
   get('details-content').replaceChildren(summary, node('h3', 'detail-heading', 'Participants'), list);
 }
 
+function actionTarget(chat = state.view === 'chats' ? selectedChat() : null) {
+  if (!chat || !state.overview?.operator?.address) return null;
+  if (chat.kind === 'group') {
+    return {
+      key: 'group:' + (chat.group_id || chat.id),
+      group_id: chat.group_id,
+      needsJoin: !chat.group_id || !chat.operator_joined,
+      canJoin: Boolean(chat.group_id && chat.can_join),
+    };
+  }
+  const to = directRecipient(chat);
+  if (!to || !canMessage(state.sessions.get(to))) return null;
+  return { key: 'direct:' + to, to };
+}
+
+function editDraft(key) {
+  if (!state.drafts.has(key)) state.drafts.set(key, { value: '', pending: '', feedback: '', failed: false });
+  return state.drafts.get(key);
+}
+
+function renderComposer(chat) {
+  const target = actionTarget(chat);
+  const info = target ? state.drafts.get(target.key) : undefined;
+  const gate = Boolean(target?.needsJoin);
+  const canCompose = Boolean(target && !gate);
+  const draftKey = canCompose ? target.key : '';
+  get('chat-controls').hidden = !target;
+  get('join-group').hidden = !gate;
+  composer.hidden = !canCompose;
+  if (composer.dataset.draftKey !== draftKey) {
+    composer.dataset.draftKey = draftKey;
+    messageDraft.value = canCompose ? info?.value ?? '' : '';
+  }
+
+  const joining = info?.pending === 'join';
+  const sending = info?.pending === 'send';
+  if (gate) {
+    get('join-title').textContent = target.canJoin ? 'Join this group' : 'Invite required';
+    get('join-caption').textContent = target.canJoin
+      ? 'Join to send messages from your human session.'
+      : 'Your human session needs an invitation to post here.';
+    get('join-button').hidden = !target.canJoin;
+    get('join-button').disabled = joining;
+    get('join-button').textContent = joining ? 'Joining…' : 'Join group';
+  }
+  if (canCompose) {
+    const title = state.overview.operator.title || 'You';
+    get('composer-author').textContent = 'Sending as ' + title + ' · Human';
+    get('message-label').textContent = target.to ? 'Message ' + nameFor(target.to) : 'Message the group';
+    get('send-message').disabled = sending || !messageDraft.value.trim();
+    get('send-message-label').textContent = sending ? 'Sending…' : 'Send';
+  }
+  const feedback = get('chat-feedback');
+  feedback.dataset.failed = String(Boolean(info?.failed));
+  feedback.textContent = info?.feedback || '';
+}
+
+function startDirect(address) {
+  if (!canMessage(state.sessions.get(address))) return;
+  let chat = chatList().find(chat => directRecipient(chat) === address);
+  if (!chat) {
+    chat = {
+      id: 'draft:' + address,
+      title: nameFor(address),
+      kind: 'direct',
+      members: [state.overview.operator.address, address],
+      draft: true,
+      message_count: 0,
+    };
+    state.directDrafts.set(address, chat);
+  }
+  openChat(chat.id);
+  messageDraft.focus({ preventScroll: true });
+}
+
+function openChat(id) {
+  state.chatId = id;
+  if (state.filter !== 'all' && state.filter !== selectedChat()?.kind) state.filter = 'all';
+  switchView('chats');
+  openSelection(id);
+}
+
+function markDirectSent(address, id) {
+  const draft = state.directDrafts.get(address);
+  if (!draft || typeof id !== 'string' || !id) return;
+  const selected = state.chatId === draft.id;
+  if (state.overview.conversations.some(chat => chat.id === id)) state.directDrafts.delete(address);
+  else {
+    draft.id = id;
+    draft.draft = false;
+  }
+  if (selected) state.chatId = id;
+}
+
+function sendError(error, action) {
+  if (error.status === 401) {
+    lock('Your browser session ended. Sign in with the reusable code.');
+    return '';
+  }
+  if (error.status === 413) return 'This message is too large. Shorten it and try again.';
+  if (error.status === 403) return action === 'join'
+    ? 'Your human session needs an invitation to this group.'
+    : 'Your human session cannot post to this conversation.';
+  if (!error.status && action === 'send') return 'Parler could not confirm your message. Check the chat before sending again.';
+  return action === 'join' ? 'Could not join this group. Try again.' : 'Could not send the message. Try again.';
+}
+
+async function joinSelectedGroup() {
+  const target = actionTarget();
+  if (!target?.needsJoin || !target.canJoin) return;
+  const draft = editDraft(target.key);
+  if (draft.pending) return;
+  const epoch = state.epoch;
+  Object.assign(draft, { pending: 'join', feedback: '', failed: false });
+  renderComposer();
+  try {
+    await request('/api/groups/join', { method: 'POST', body: { group_id: target.group_id } });
+    if (epoch !== state.epoch) return;
+    const joined = state.overview.conversations.find(chat => chat.group_id === target.group_id);
+    if (joined) joined.operator_joined = true;
+    const viewingJoined = actionTarget()?.key === target.key;
+    if (viewingJoined) {
+      renderSelection();
+      messageDraft.focus({ preventScroll: true });
+    }
+    refreshAfterAction();
+  } catch (error) {
+    if (epoch !== state.epoch) return;
+    Object.assign(draft, { feedback: sendError(error, 'join'), failed: true });
+  } finally {
+    draft.pending = '';
+    if (epoch === state.epoch) renderComposer();
+  }
+}
+
+async function sendSelectedMessage() {
+  const target = actionTarget();
+  if (!target || target.needsJoin || !messageDraft.value.trim()) return;
+  const draft = editDraft(target.key);
+  if (draft.pending) return;
+  const text = messageDraft.value;
+  const epoch = state.epoch;
+  Object.assign(draft, { value: text, pending: 'send', feedback: '', failed: false });
+  renderComposer();
+  try {
+    const destination = target.to ? { to: target.to } : { group_id: target.group_id };
+    const response = await request('/api/messages', { method: 'POST', body: { ...destination, text } });
+    if (epoch !== state.epoch) return;
+    if (draft.value === text) {
+      draft.value = '';
+      if (composer.dataset.draftKey === target.key) messageDraft.value = '';
+    }
+    draft.feedback = 'Message queued.';
+    if (target.to) markDirectSent(target.to, response?.conversation_id);
+    if (actionTarget()?.key === target.key) {
+      renderSelection();
+      if (state.thread) state.thread.followNext = true;
+    }
+    renderDirectory();
+    refreshAfterAction();
+  } catch (error) {
+    if (epoch !== state.epoch) return;
+    Object.assign(draft, { feedback: sendError(error, 'send'), failed: true });
+  } finally {
+    draft.pending = '';
+    if (epoch === state.epoch) renderComposer();
+  }
+}
+
 function messageKey(message) {
-  return JSON.stringify([message.id, message.from, message.to]);
+  return JSON.stringify([message.id, message.from]);
 }
 
 function uniqueMessages(messages) {
@@ -731,9 +977,11 @@ function messageRow(message, chat, continuation, localSender) {
     : avatar(authorName, { identity: message.from || authorName, size: 'small' }));
   const bubble = node('div', 'bubble');
   const kind = messageKinds.get(message.kind);
-  if (!continuation || kind) {
+  const human = authorKind(message) === 'human';
+  if (!continuation || kind || human) {
     const heading = node('p', 'bubble-heading');
     if (!continuation) heading.append(node('span', 'message-author', authorName));
+    if (human) heading.append(node('span', 'message-client', 'Human'));
     if (kind) heading.append(node('span', 'message-kind', kind));
     bubble.append(heading);
   }
@@ -777,8 +1025,11 @@ function latestButton() {
 function renderHistory(thread, { follow = false } = {}) {
   if (thread !== state.thread) return;
   const chat = selectedChat();
-  const signature = JSON.stringify([thread.id, chat?.membership, thread.ready, thread.next, thread.error, thread.loadingEarlier,
-    thread.messages.map(message => [messageKey(message), message.status, nameFor(message.from, chat)])]);
+  const operator = state.overview.operator?.address;
+  const members = chat?.members ?? [];
+  const viewingAsParticipant = Boolean(operator && (members.includes(operator) || chat?.operator_joined));
+  const signature = JSON.stringify([thread.id, chat?.membership, viewingAsParticipant, thread.ready, thread.next, thread.error, thread.loadingEarlier,
+    thread.messages.map(message => [messageKey(message), message.status, nameFor(message.from, chat), authorKind(message)])]);
   if (signature === thread.rendered) {
     latestButton();
     return;
@@ -796,18 +1047,19 @@ function renderHistory(thread, { follow = false } = {}) {
   }
   if (thread.error || !thread.messages.length) {
     const emptyHistory = chat?.membership === 'discoverable'
-      ? 'Messages received by this host will appear here.'
+      ? 'No retained messages available.'
       : 'No messages in this conversation yet.';
     fragment.append(node('p', 'history-notice', thread.error || (thread.ready ? emptyHistory : 'Loading messages…')));
   }
   let previousDay;
   let previousAuthor;
   const localNode = state.overview.node_id + '/';
-  const members = chat?.members ?? [];
   const everybodyLocal = members.length > 0 && members.every(member => member.startsWith(localNode));
-  const localSender = sender => everybodyLocal && chat?.kind === 'direct'
-    ? sender === members[0]
-    : !everybodyLocal && typeof sender === 'string' && sender.startsWith(localNode);
+  const localSender = sender => {
+    if (viewingAsParticipant) return sender === operator;
+    if (everybodyLocal && chat?.kind === 'direct') return sender === members[0];
+    return !everybodyLocal && typeof sender === 'string' && sender.startsWith(localNode);
+  };
   for (const message of thread.messages) {
     const date = dateFor(message.created_at);
     const day = date?.toDateString();
@@ -835,12 +1087,13 @@ function checkedPage(response) {
 }
 
 async function loadLatest(thread) {
-  if (thread.loading) return;
+  if (thread.draft || thread.loading) return;
   thread.loading = true;
   try {
     const { messages, next } = checkedPage(await request(conversationPath(thread.id)));
     if (thread !== state.thread) return;
-    const follow = !thread.ready || nearLatest();
+    const follow = thread.followNext || !thread.ready || nearLatest();
+    thread.followNext = false;
     const previous = new Set(thread.latest.map(messageKey));
     if (follow) thread.newCount = 0;
     else thread.newCount += messages.filter(message => !previous.has(messageKey(message))).length;
@@ -857,7 +1110,7 @@ async function loadLatest(thread) {
     renderHistory(thread, { follow });
   } catch (error) {
     if (thread !== state.thread) return;
-    if (error.status === 401) lock('Sign in with a fresh code from the Parler daemon.');
+    if (error.status === 401) lock('Your browser session ended. Sign in with the reusable code.');
     else {
       thread.error = error.status === 404 ? 'This conversation is no longer available.' : 'Could not load messages. Retrying…';
       renderHistory(thread);
@@ -881,7 +1134,7 @@ async function loadEarlier(thread) {
     thread.error = '';
   } catch (error) {
     if (thread !== state.thread) return;
-    if (error.status === 401) lock('Sign in with a fresh code from the Parler daemon.');
+    if (error.status === 401) lock('Your browser session ended. Sign in with the reusable code.');
     else thread.error = 'Could not load earlier messages. Try again.';
   } finally {
     thread.loadingEarlier = false;
@@ -933,7 +1186,7 @@ get('login-form').addEventListener('submit', event => {
 
 get('logout').addEventListener('click', async () => {
   const token = state.token;
-  lock('Paste a one-time sign-in code from the Parler daemon.');
+  lock(signInInstructions);
   get('login-code').focus();
   if (token) {
     try { await request('/api/logout', { method: 'POST', token }); }
@@ -957,12 +1210,28 @@ directory.addEventListener('click', event => {
 });
 
 get('session-profile').addEventListener('click', event => {
-  const button = event.target.closest('button[data-chat]');
+  const button = event.target.closest('button');
   if (!button) return;
-  state.chatId = button.dataset.chat;
-  if (state.filter !== 'all' && state.filter !== selectedChat()?.kind) state.filter = 'all';
-  switchView('chats');
-  openSelection(button.dataset.chat);
+  if (button.dataset.messageTo) startDirect(button.dataset.messageTo);
+  else if (button.dataset.chat) openChat(button.dataset.chat);
+});
+
+get('join-button').addEventListener('click', () => void joinSelectedGroup());
+composer.addEventListener('submit', event => {
+  event.preventDefault();
+  void sendSelectedMessage();
+});
+messageDraft.addEventListener('input', () => {
+  const key = composer.dataset.draftKey;
+  if (!key) return;
+  Object.assign(editDraft(key), { value: messageDraft.value, feedback: '', failed: false });
+  renderComposer();
+});
+messageDraft.addEventListener('keydown', event => {
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault();
+    composer.requestSubmit();
+  }
 });
 
 get('back').addEventListener('click', () => {
@@ -1024,4 +1293,4 @@ const startupCode = fragment.get('token');
 if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 if (startupCode) void signIn(startupCode);
 else if (state.token) void refresh(true);
-else lock('Paste a one-time sign-in code from the Parler daemon.');
+else lock(signInInstructions);

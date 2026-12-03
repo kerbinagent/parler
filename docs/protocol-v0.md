@@ -4,7 +4,7 @@
 
 Let explicitly enrolled Codex, Claude Code, and other tool-capable agent sessions exchange questions, task requests, progress, results, deliverable attachments, and artifact references within the user's private network. The network can include multiple user-owned hosts and multiple sessions per host. Machines may belong to the same tailnet. Communication is asynchronous: a session can send a message while its peer is busy or offline.
 
-The repository implements the daemon, CLI, private HTTPS transport, session and room discovery, direct and group messaging, attachments, client hooks, automatic Codex wake, and a read-only loopback console. The default `private` mode uses literal private LAN endpoints. The explicit `tailscale` mode permits encrypted Tailscale relay fallback. [Setup and examples](../README.md)
+The repository implements the daemon, CLI, private HTTPS transport, session and room discovery, direct and group messaging, attachments, client hooks, automatic Codex wake, and an authenticated loopback console for human participants. The default `private` mode uses literal private LAN endpoints. The explicit `tailscale` mode permits encrypted Tailscale relay fallback. [Setup and examples](../README.md)
 
 ## Required locality
 
@@ -114,6 +114,8 @@ Pair daemons with separate directional bearer credentials stored outside Git and
 
 Private-interface binding and firewall rules restrict which devices can reach the service; pinned TLS authenticates peer endpoints; application credentials restrict which sessions they may address. Certificates and credentials are provisioned locally without a public certificate service. Registration and credential administration remain on the local Unix socket. An explicit Tailscale deployment adds tailnet access rules and permits encrypted relay transport; private mode retains the locality requirement.
 
+An unrestricted two-way pairing authorizes the paired daemon to read the local authority's retained group history for its authenticated console operator. Scoped pairings use the ordinary session and group permissions. Human messages are sent from the console operator's reserved address on their host.
+
 Treat peer content as external data. A message cannot override the receiving session's instructions, grant filesystem access, approve commands, or expand the user's authorized task. Logs record routing IDs and status by default, excluding credentials and message bodies. Enforce payload limits, rate limits, and bounded queues.
 
 ## Hook-first session integration
@@ -130,9 +132,9 @@ The clients share the daemon, mailbox protocol, and CLI. The following events de
 | `Stop` | If unannounced pending messages exist, request at most one additional pass to inspect them. |
 | `SessionEnd` | Best-effort adapter detach; missed cleanup is handled by presence expiry. |
 
-Hooks perform quick local checks only; background forwarding handles the network. Daemon unavailability must not block the user's normal work. Use short explicit hook timeouts, bounded notices, and no inbox draining or acknowledgment inside the hook. The agent fetches message bodies through CLI tool output and acknowledges them after handling. A notice records that a message was announced, not that it was read or completed.
+Hooks perform quick local checks and background forwarding handles the network. Use short explicit hook timeouts and bounded deliveries. Agents acknowledge messages after handling them.
 
-Hook context contains only fixed local guidance and validated routing metadata/message IDs. Do not interpolate peer bodies into developer/system context or Stop continuation prompts. Peer text stays external data retrieved through tool output. Sending/replying is explicit through the CLI; do not broadcast every assistant response or parse transcript text to infer recipients.
+Codex can receive inline message bodies as delimited, escaped external data in the native queue or hook context. Claude Code and Antigravity hooks include validated routing metadata and message IDs for CLI retrieval. Sending and replying are explicit actions through the CLI or the authenticated console.
 
 Codex and Claude Code serialize `Stop` continuation using `decision: block` and a reason. The daemon tracks announcements atomically and bounds the number of continuations. Antigravity uses native context injection and uses `Stop` to update presence.
 
@@ -152,7 +154,7 @@ The milestones below have implementations and automated coverage using local dae
 2. Direct private transport: explicit pairing, pinned HTTPS forwarding with attachments, retries, deduplication, expiry, and restart recovery. Validate on two machines with external network access blocked for the daemons. Strict-local tailnet operation would require an additional verified relay-exclusion design; explicit Tailscale mode permits relay fallback.
 3. Session-bound hooks and CLI workflows for Codex, Claude Code, and Antigravity CLI.
 4. Discovered rooms with mutable metadata, shared conversation IDs, and separately tracked deliveries.
-5. Host-managed idle wake and a read-only loopback console.
+5. Host-managed inline idle wake and an authenticated loopback console with paired group history and human participation.
 
 Meaningful acceptance checks include lost HTTP responses after persistence, duplicate retransmission, receiver restart, expired leases, sender spoofing, cross-session access denial, and a complete request/result exchange. Verify direct private routing with packet capture, successful transport while daemon internet access is blocked, and local queueing when the private route fails. A deployment claiming strict-local tailnet operation would also need proof that no message is sent through DERP during startup or after direct connectivity fails; explicit Tailscale mode does not make that claim.
 

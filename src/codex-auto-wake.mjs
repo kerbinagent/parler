@@ -1,38 +1,12 @@
-import { spawn } from 'node:child_process';
-import { homedir } from 'node:os';
 import { address } from './common.mjs';
-import { notificationText } from './codex-wake.mjs';
+import { defaultCodexSocket, queueCodexNotice } from './codex-wake.mjs';
 
 const THREAD_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const WAKE_COOLDOWN_MS = 10_000;
 const MAX_RETRY_MS = 60_000;
 
-function queueNotice(command, threadId, notice, { signal, timeoutMs }) {
-  return new Promise(resolve => {
-    const processGroup = process.platform !== 'win32';
-    const child = spawn(command, ['queue', '--thread', threadId, '--message', notice], {
-      cwd: homedir(), detached: processGroup, stdio: 'ignore', windowsHide: true,
-    });
-    let unavailable = false;
-    const stop = () => {
-      if (child.pid === undefined) return;
-      try {
-        if (processGroup) process.kill(-child.pid, 'SIGKILL');
-        else child.kill('SIGKILL');
-      } catch { /* The command can exit before cancellation reaches it. */ }
-    };
-    const timer = setTimeout(stop, timeoutMs);
-    signal.addEventListener('abort', stop, { once: true });
-    child.once('error', error => { unavailable = ['ENOENT', 'EACCES'].includes(error.code); });
-    child.once('close', code => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', stop);
-      resolve(code === 0 ? 'queued' : unavailable ? 'unavailable' : 'failed');
-    });
-  });
-}
-
-export function createCodexWakeWorker({ stateDir, store, command = 'codex', now = Date.now, timeoutMs = 10_000 }) {
+export function createCodexWakeWorker({ stateDir, store, command = 'codex',
+  socketPath = command === 'codex' ? defaultCodexSocket() : undefined, now = Date.now, timeoutMs = 10_000 }) {
   const shutdown = new AbortController();
   const attempts = new Map();
   let active, lastSessionId, commandUnavailableUntil = 0;
@@ -43,7 +17,7 @@ export function createCodexWakeWorker({ stateDir, store, command = 'codex', now 
   }
 
   function recordWake(sessionId, attempt) {
-    try { store.markWakeIds(sessionId, attempt.accepted); }
+    try { store.completeCodexNotice(sessionId, attempt.accepted, true); }
     catch { retry(attempt); return; }
     attempt.accepted = undefined;
     attempt.failures = 0;
@@ -68,22 +42,25 @@ export function createCodexWakeWorker({ stateDir, store, command = 'codex', now 
       const session = store.getSession(sessionId);
       if (session.client_kind !== 'codex' || session.coordinator_role !== 'main' ||
           session.presence === 'closed' || session.closed || !THREAD_ID.test(session.native_id)) continue;
-      const { wake_ids: ids } = store.pendingWakeIds(sessionId);
-      if (!ids.length) continue;
+      if (!store.hasCodexNotice(sessionId)) continue;
 
       address(session.address);
-      const notice = notificationText(stateDir, session.address);
       attempts.set(sessionId, attempt);
       lastSessionId = sessionId;
-      const result = await queueNotice(command, session.native_id, notice, { signal: shutdown.signal, timeoutMs });
-      if (result === 'queued') {
-        attempt.accepted = ids;
-        recordWake(sessionId, attempt);
-      } else if (!shutdown.signal.aborted) {
-        retry(attempt);
-        if (result === 'unavailable') commandUnavailableUntil = now() + MAX_RETRY_MS;
+      const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutMs)]);
+      try {
+        const result = await queueCodexNotice({ socketPath, command, signal, threadId: session.native_id, stateDir,
+          sessionAddress: session.address, claim: () => store.claimCodexNotice(sessionId),
+          release: id => store.completeCodexNotice(sessionId, id, false) });
+        if (result.claimId) {
+          attempt.accepted = result.claimId;
+          recordWake(sessionId, attempt);
+        } else retry(attempt);
+      } catch (error) {
+        if (!shutdown.signal.aborted) retry(attempt);
+        if (error.code === 'CODEX_BINARY_UNAVAILABLE') commandUnavailableUntil = now() + MAX_RETRY_MS;
       }
-      // Leave the next session to the next tick, even when the child fails.
+      // Leave the next session to the next tick, even when Codex fails.
       return;
     }
   }
