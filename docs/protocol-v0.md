@@ -94,6 +94,8 @@ Managed rooms appear in filtered snapshots from their authority. A separate grou
 
 Each delivery has one `to` and a unique delivery `id`, and all copies share a logical `group.message_id`. The room ID becomes the envelope's `conversation_id`. Group replies put the earlier logical message ID in `group.reply_to`. Managed sends use the current room membership and both sides check authority before transferring to or from another member. The sender queues its copies in one SQLite commit. Each copy uses the usual pairwise ACLs, durable attachment receipt, acknowledgment, and retry workflow.
 
+A group message can include `body.mentions`, an array of up to 32 entries with `address`, `start`, and `end`. Offsets are UTF-16 indices into `body.text`, with an exclusive end. Ranges must be ordered and non-overlapping, start with `@`, and name addresses in the message roster. The text remains readable on clients that display only `body.text`.
+
 ## Network endpoints and delivery
 
 - `GET /v0/sessions`: authoritative snapshot of advertised sessions visible to the authenticated peer.

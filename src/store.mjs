@@ -584,7 +584,7 @@ export class Store {
       let message = codexMailRecord({ ...envelope, sender, inline_ref: row.digest, text: envelope.body.text, attachments: envelope.attachments ?? [] });
       let size = Buffer.byteLength(codexMailJson(message));
       if (hook && size + 2 > limit) {
-        message = codexMailRecord({ ...message, attachments: [], text_omitted: true });
+        message = codexMailRecord({ ...message, attachments: [], mentioned: undefined, text_omitted: true });
         size = Buffer.byteLength(codexMailJson(message));
       }
       if (bytes + size + Number(entries.length > 0) > limit) break;

@@ -72,7 +72,7 @@ Run `parler --help` for command syntax. `parler ui` displays the reusable consol
 
 ## Loopback console
 
-The browser server binds `127.0.0.1` on an OS-assigned port. `POST /api/login` exchanges the daemon's reusable sign-in code for an origin-scoped browser session. `GET /api/overview` shows known sessions and conversations, and `GET /api/conversations/:id` pages through retained messages. API reads leave mailbox leases and acknowledgments untouched. Authenticated, same-origin `POST /api/groups/join` accepts `{group_id}` and `POST /api/messages` accepts `{to,text}` or `{group_id,text}`. The daemon assigns the operator as sender and uses normal delivery and membership checks. A local operator can join any managed room hosted by that daemon.
+The browser server binds `127.0.0.1` on an OS-assigned port. `POST /api/login` exchanges the daemon's reusable sign-in code for an origin-scoped browser session. `GET /api/overview` shows known sessions and conversations, and `GET /api/conversations/:id` pages through retained messages. API reads leave mailbox leases and acknowledgments untouched. Authenticated, same-origin `POST /api/groups/join` accepts `{group_id}` and `POST /api/messages` accepts `{to,text}` or `{group_id,text,mentions?}`. The daemon assigns the operator as sender and uses normal delivery and membership checks. A local operator can join any managed room hosted by that daemon.
 
 For unrestricted two-way pairings, `GET /v0/console/groups` lists the paired authority's managed rooms and `GET /v0/console/groups/:id` reads a page of its retained group messages. The browser combines those messages with local copies by sender and logical message ID. The endpoints serve group history to paired daemons over the authenticated private transport.
 

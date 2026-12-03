@@ -1,4 +1,4 @@
-import { address, cleanText, CONSOLE_OPERATOR_ID, filename, identifier, LIMITS } from './common.mjs';
+import { address, cleanText, CONSOLE_OPERATOR_ID, filename, identifier, LIMITS, messageMentions } from './common.mjs';
 
 export const INLINE_REF = /^[0-9a-f]{64}$/;
 export const CODEX_NOTICE_COUNT = 8;
@@ -20,6 +20,16 @@ export function codexMailRecord(value) {
     const { id, title, message_id, reply_to } = value.group;
     record.group = { id: identifier(id, 'group id'), title: cleanText(title, 'group title', 80), message_id: identifier(message_id, 'group message id') };
     if (reply_to != null) record.group.reply_to = identifier(reply_to, 'group reply id');
+    let mentioned = value.mentioned;
+    if (value.body) {
+      try { mentioned = messageMentions(value.body, value.group.members)?.map(mention => mention.address); }
+      catch { mentioned = undefined; }
+    }
+    if (mentioned !== undefined) {
+      if (!Array.isArray(mentioned) || mentioned.length > 32) throw new Error('Invalid mail mentions');
+      mentioned.forEach(address);
+      if (mentioned.length) record.mentioned = [...new Set(mentioned)];
+    }
   }
   if (!Array.isArray(value.attachments) || value.attachments.length > LIMITS.attachmentCount) throw new Error('Invalid mail attachments');
   record.attachments = value.attachments.map(item => ({ id: identifier(item.id, 'attachment id'), filename: filename(item.filename) }));
@@ -47,6 +57,7 @@ export function codexInboxText(prefix, messages, { hook = false } = {}) {
   ];
   if (records.some(record => record.inline_ref)) lines.push(`After handling each record, acknowledge it with ${prefix} ack --inline-ref REF using its inline_ref.`);
   if (records.some(record => record.group)) lines.push('Group records identify their room by group.id and their logical message by group.message_id.');
+  if (records.some(record => record.mentioned)) lines.push('The mentioned field lists the participant addresses tagged by the sender.');
   if (records.some(record => record.attachments.length > 0)) lines.push(`Export a needed attachment with ${prefix} attachments export --message ID --attachment ATTACHMENT_ID --output RELATIVE_PATH.`);
   if (records.some(record => record.text_omitted)) lines.push(`For text_omitted records, get the full message with ${prefix} receive --limit 20 and use its normal delivery token after handling.`);
   return [...lines, '<parler_external_mail>', data, '</parler_external_mail>'].join('\n');

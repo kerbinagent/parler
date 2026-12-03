@@ -834,10 +834,13 @@ test('the console reads retained open and private group history from a fully pai
   assert.equal((await consolePost(b, '/api/groups/join', { group_id: privateRoom.id }, headers)).status, 404);
   assert.equal((await consolePost(b, '/api/groups/join', { group_id: openRoom.id }, headers)).status, 200);
   assert.equal((await overview()).conversations.find(item => item.id === openId).operator_joined, true);
-  assert.equal((await consolePost(b, '/api/messages', { group_id: openRoom.id, text: 'Human message in remote room.' }, headers)).status, 201);
+  const text = '@Room owner, hello from the other host.';
+  const mentions = [{ address: owner.address, start: 0, end: text.indexOf(',') }];
+  assert.equal((await consolePost(b, '/api/messages', { group_id: openRoom.id, text, mentions }, headers)).status, 201);
   const mail = await waitFor(async () => (await ok(a, 'GET', '/local/messages', undefined, owner.token)).messages[0], 'group message from remote operator');
   assert.equal(mail.from, initial.operator.address);
   assert.equal(mail.group.id, openRoom.id);
+  assert.deepEqual(mail.body, { text, mentions });
 });
 
 test('console history is unavailable through scoped pairings and without peer authentication', async t => {
@@ -871,11 +874,17 @@ test('a signed-in console uses its stable human identity to join a local group a
   assert.equal((await consolePost(node, '/api/messages', { to: agent.address, text: 'Forged sender', from: agent.address }, headers)).status, 400);
   assert.equal((await consolePost(node, '/api/messages', { group_id: room.id, text: 'Before joining' }, headers)).status, 404);
   assert.equal((await consolePost(node, '/api/groups/join', { group_id: room.id }, headers)).status, 200);
-  const groupText = 'A human **in the group**';
+  const groupText = '👋 @Coding session, please review this.';
+  const mentions = [{ address: agent.address, start: groupText.indexOf('@'), end: groupText.indexOf(',') }];
   const dmText = 'A human **in a DM**\nSecond line.';
-  const group = await consolePost(node, '/api/messages', { group_id: room.id, text: groupText }, headers);
+  const group = await consolePost(node, '/api/messages', { group_id: room.id, text: groupText, mentions }, headers);
   assert.equal(group.status, 201);
-  assert.deepEqual(await group.json(), { conversation_id: 'group-' + room.id });
+  const { conversation_id: groupId } = await group.json();
+  assert.equal(groupId, 'group-' + room.id);
+  assert.equal((await consolePost(node, '/api/messages', { group_id: room.id, text: groupText,
+    mentions: [{ ...mentions[0], address: node.info.node_id + '/outsider' }],
+  }, headers)).status, 400);
+  assert.equal((await consolePost(node, '/api/messages', { to: agent.address, text: groupText, mentions }, headers)).status, 400);
   const dm = await consolePost(node, '/api/messages', { to: agent.address, text: dmText }, headers);
   assert.equal(dm.status, 201);
   const { conversation_id: dmId } = await dm.json();
@@ -885,7 +894,9 @@ test('a signed-in console uses its stable human identity to join a local group a
     return messages.length >= 2;
   }, 'group and direct messages from the user');
   assert.ok(messages.every(message => message.from === operator.address));
-  assert.equal(messages.find(message => message.group?.id === room.id)?.body.text, groupText);
+  assert.deepEqual(messages.find(message => message.group?.id === room.id)?.body, { text: groupText, mentions });
+  const groupHistory = await fetch(url + '/api/conversations/' + groupId, { headers }).then(response => response.json());
+  assert.deepEqual(groupHistory.messages[0]?.body, { text: groupText, mentions });
   assert.equal(messages.find(message => !message.group)?.body.text, dmText);
   await ok(node, 'POST', '/local/messages', { to: operator.address, kind: 'message', body: { text: 'Agent reply' } }, agent.token);
   const history = await waitFor(async () => {

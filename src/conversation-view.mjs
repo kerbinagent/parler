@@ -1,5 +1,5 @@
 import {
-  address, CONSOLE_OPERATOR_ID, fail, filename, groupRoster, identifier, LIMITS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, sha256,
+  address, CONSOLE_OPERATOR_ID, fail, filename, groupRoster, identifier, LIMITS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, messageMentions, sha256,
 } from './common.mjs';
 
 const PAGE_SIZE = 50;
@@ -28,9 +28,11 @@ function messagePreview(text, from, createdAt) {
 }
 
 function messageView({ id, from, to, created_at, kind, status, body, attachments = [] }) {
+  let mentions;
+  try { mentions = messageMentions(body); } catch { /* Older senders can use arbitrary body metadata. */ }
   return {
     id, from, to, created_at, kind, ...(status && { status }), ...humanAuthor(from),
-    body: { text: body.text },
+    body: { text: body.text, ...(mentions?.length && { mentions }) },
     attachments: attachments.map(attachment => ({ filename: attachment.filename, size_bytes: attachment.size_bytes })),
   };
 }

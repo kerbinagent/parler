@@ -10,6 +10,7 @@ const details = get('details');
 const detailsToggle = get('details-toggle');
 const messageDraft = get('message-draft');
 const composer = get('composer');
+const mentionSuggestions = get('mention-suggestions');
 const compact = matchMedia('(max-width: 1079px)');
 const mobile = matchMedia('(max-width: 680px)');
 const sessionKey = 'parler.console.session';
@@ -46,6 +47,8 @@ const state = {
 };
 let pollTimer;
 let announcementFrame;
+let mentionMenu;
+let dismissedMention;
 
 function node(tag, className, content) {
   const result = document.createElement(tag);
@@ -100,6 +103,7 @@ function lock(message) {
   state.drafts.clear();
   messageDraft.value = '';
   composer.dataset.draftKey = '';
+  dismissMentionMenu();
   get('chat-feedback').textContent = '';
   state.chatId = null;
   state.sessionId = null;
@@ -187,7 +191,7 @@ async function refresh(initial = false) {
       state.chatId = chats[0]?.id ?? null;
       state.thread = null;
     }
-    if (!state.sessions.has(state.sessionId)) state.sessionId = state.sessions.keys().next().value ?? null;
+    if (!profileSession(state.sessionId)) state.sessionId = state.sessions.keys().next().value ?? null;
     renderDirectory();
     renderSelection();
     if (state.thread) await loadLatest(state.thread);
@@ -281,6 +285,13 @@ function directRecipient(chat) {
 function canMessage(session) {
   const operator = state.overview?.operator;
   return Boolean(operator?.address && session && session.address !== operator.address && session.presence !== 'closed' && session.can_message !== false);
+}
+
+function profileSession(address) {
+  const session = state.sessions.get(address);
+  if (session) return session;
+  const chat = chatList().find(chat => chat.members?.includes(address));
+  if (chat) return { address, title: nameFor(address, chat) };
 }
 
 function displayChatTitle(chat) {
@@ -385,7 +396,7 @@ function chatSummary(chat) {
 
 function renderSelection() {
   const showingChat = state.view === 'chats';
-  const selected = showingChat ? selectedChat() : state.sessions.get(state.sessionId);
+  const selected = showingChat ? selectedChat() : profileSession(state.sessionId);
   get('content-empty').hidden = Boolean(selected);
   get('content-header').hidden = !selected;
   get('conversation').hidden = !selected || !showingChat;
@@ -505,13 +516,34 @@ function updateDetails(chat) {
   }
   const list = node('ul', 'member-list');
   for (const member of members) {
-    const entry = node('li', 'member');
+    const entry = node('li');
+    const button = profileButton(member.member, member.name, 'member');
     const text = node('span', 'member-copy');
     text.append(node('span', 'member-name', member.name), node('span', 'member-subtitle', member.detail));
-    entry.append(avatar(member.name, { identity: member.member, size: 'small', presence: member.presence }), text);
+    button.append(avatar(member.name, { identity: member.member, size: 'small', presence: member.presence }), text);
+    entry.append(button);
     list.append(entry);
   }
   get('details-content').replaceChildren(summary, node('h3', 'detail-heading', 'Participants'), list);
+}
+
+function profileButton(address, name, className, text) {
+  const button = node('button', className, text);
+  button.type = 'button';
+  button.dataset.profile = address;
+  button.setAttribute('aria-label', 'View profile for ' + name);
+  return button;
+}
+
+function openProfile(address) {
+  if (!profileSession(address)) return;
+  if (compact.matches) state.detailsOpen = false;
+  state.sessionId = address;
+  switchView('sessions');
+  openSelection(address);
+  const heading = get('selection-name');
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
 }
 
 function actionTarget(chat = state.view === 'chats' ? selectedChat() : null) {
@@ -525,13 +557,99 @@ function actionTarget(chat = state.view === 'chats' ? selectedChat() : null) {
     };
   }
   const to = directRecipient(chat);
-  if (!to || !canMessage(state.sessions.get(to))) return null;
+  if (!to || !canMessage(profileSession(to))) return null;
   return { key: 'direct:' + to, to };
 }
 
 function editDraft(key) {
-  if (!state.drafts.has(key)) state.drafts.set(key, { value: '', pending: '', feedback: '', failed: false });
+  if (!state.drafts.has(key)) state.drafts.set(key, { value: '', mentions: [], pending: '', feedback: '', failed: false });
   return state.drafts.get(key);
+}
+
+function updateDraftText(draft, value) {
+  if (draft.value !== value && draft.mentions.length) {
+    let start = 0, end = draft.value.length, newEnd = value.length;
+    while (start < end && start < newEnd && draft.value[start] === value[start]) start++;
+    while (end > start && newEnd > start && draft.value[end - 1] === value[newEnd - 1]) { end--; newEnd--; }
+    const shift = newEnd - end;
+    draft.mentions = draft.mentions.flatMap(mention => {
+      if (mention.end <= start) return [mention];
+      if (mention.start >= end) return [{ ...mention, start: mention.start + shift, end: mention.end + shift }];
+      return [];
+    });
+  }
+  Object.assign(draft, { value, feedback: '', failed: false });
+}
+
+function dismissMentionMenu() {
+  mentionMenu = undefined;
+  mentionSuggestions.hidden = true;
+  messageDraft.removeAttribute('aria-activedescendant');
+}
+
+function highlightMention(index, scroll = false) {
+  mentionMenu.index = index;
+  for (const [i, option] of [...mentionSuggestions.children].entries()) option.setAttribute('aria-selected', String(i === index));
+  const option = mentionSuggestions.children[index];
+  messageDraft.setAttribute('aria-activedescendant', option.id);
+  if (scroll) option.scrollIntoView({ block: 'nearest' });
+}
+
+function renderMentionMenu() {
+  const chat = selectedChat();
+  const key = composer.dataset.draftKey;
+  const draft = state.drafts.get(key);
+  if (composer.hidden || state.view !== 'chats' || chat?.kind !== 'group' || document.activeElement !== messageDraft ||
+      messageDraft.selectionStart !== messageDraft.selectionEnd || draft?.mentions.length >= 32) return dismissMentionMenu();
+  const end = messageDraft.selectionStart;
+  const match = /(?:^|[\s([{])@([^@\r\n]{0,80})$/u.exec(messageDraft.value.slice(0, end));
+  if (!match) return dismissMentionMenu();
+  const start = end - match[1].length - 1;
+  const query = match[1].toLocaleLowerCase();
+  const context = JSON.stringify([key, start, query]);
+  if (dismissedMention === context || draft?.mentions.some(mention => mention.start < end && mention.end > start)) return dismissMentionMenu();
+  const options = [];
+  for (const address of chat.members ?? []) {
+    if (address === state.overview.operator.address) continue;
+    const name = nameFor(address, chat);
+    const session = state.sessions.get(address);
+    if (![name, session?.title, address].some(text => text?.toLocaleLowerCase().includes(query))) continue;
+    options.push({ address, name, session });
+  }
+  if (!options.length) return dismissMentionMenu();
+  const signature = JSON.stringify([context, options]);
+  if (mentionMenu?.signature === signature) return;
+  mentionMenu = { options, context, signature, start, end };
+  mentionSuggestions.replaceChildren(...options.map(({ name, address, session }, index) => {
+    const option = node('li', 'mention-option');
+    option.id = 'mention-option-' + index;
+    option.dataset.index = index;
+    option.setAttribute('role', 'option');
+    const meta = [session?.title !== name && session?.title, session?.host_label ?? address.split('/')[0]];
+    if (options.some(other => other.address !== address && other.name === name)) meta.push(address.split('/')[1]);
+    const labels = node('span', 'member-copy');
+    labels.append(node('span', 'member-name', name), node('span', 'member-subtitle', meta.filter(Boolean).join(' · ')));
+    option.append(avatar(name, { identity: address, size: 'small' }), labels);
+    return option;
+  }));
+  mentionSuggestions.hidden = false;
+  highlightMention(0);
+}
+
+function insertMention(index) {
+  const option = mentionMenu?.options[index];
+  if (!option) return;
+  const { start, end } = mentionMenu;
+  const draft = editDraft(composer.dataset.draftKey);
+  const selection = option.name.length > 1 && option.name.startsWith('@') ? option.name : '@' + option.name;
+  const next = messageDraft.value.slice(end);
+  const separator = /^\s/u.test(next) ? '' : ' ';
+  messageDraft.setRangeText(selection + separator, start, end, 'end');
+  updateDraftText(draft, messageDraft.value);
+  draft.mentions.push({ address: option.address, start, end: start + selection.length });
+  draft.mentions.sort((a, b) => a.start - b.start);
+  messageDraft.focus({ preventScroll: true });
+  renderComposer();
 }
 
 function renderComposer(chat) {
@@ -546,6 +664,7 @@ function renderComposer(chat) {
   if (composer.dataset.draftKey !== draftKey) {
     composer.dataset.draftKey = draftKey;
     messageDraft.value = canCompose ? info?.value ?? '' : '';
+    dismissedMention = undefined;
   }
 
   const joining = info?.pending === 'join';
@@ -563,21 +682,24 @@ function renderComposer(chat) {
     const title = state.overview.operator.title || 'You';
     get('composer-author').textContent = 'Sending as ' + title + ' · Human';
     get('message-label').textContent = target.to ? 'Message ' + nameFor(target.to) : 'Message the group';
+    messageDraft.placeholder = target.group_id ? 'Write a message… Type @ to mention' : 'Write a message…';
     get('send-message').disabled = sending || !messageDraft.value.trim();
     get('send-message-label').textContent = sending ? 'Sending…' : 'Send';
   }
   const feedback = get('chat-feedback');
   feedback.dataset.failed = String(Boolean(info?.failed));
   feedback.textContent = info?.feedback || '';
+  renderMentionMenu();
 }
 
 function startDirect(address) {
-  if (!canMessage(state.sessions.get(address))) return;
+  const session = profileSession(address);
+  if (!canMessage(session)) return;
   let chat = chatList().find(chat => directRecipient(chat) === address);
   if (!chat) {
     chat = {
       id: 'draft:' + address,
-      title: nameFor(address),
+      title: session.title,
       kind: 'direct',
       members: [state.overview.operator.address, address],
       draft: true,
@@ -655,15 +777,19 @@ async function sendSelectedMessage() {
   const draft = editDraft(target.key);
   if (draft.pending) return;
   const text = messageDraft.value;
+  const mentions = draft.mentions;
   const epoch = state.epoch;
   Object.assign(draft, { value: text, pending: 'send', feedback: '', failed: false });
   renderComposer();
   try {
     const destination = target.to ? { to: target.to } : { group_id: target.group_id };
-    const response = await request('/api/messages', { method: 'POST', body: { ...destination, text } });
+    const response = await request('/api/messages', { method: 'POST', body: { ...destination, text,
+      ...(target.group_id && mentions.length && { mentions }),
+    } });
     if (epoch !== state.epoch) return;
-    if (draft.value === text) {
+    if (draft.value === text && draft.mentions === mentions) {
       draft.value = '';
+      draft.mentions = [];
       if (composer.dataset.draftKey === target.key) messageDraft.value = '';
     }
     draft.feedback = 'Message queued.';
@@ -966,6 +1092,38 @@ function renderMarkdown(text) {
   return container;
 }
 
+function renderMessageBody({ text, mentions }) {
+  if (!mentions?.length) return renderMarkdown(text);
+  const marker = '\uE000' + crypto.randomUUID() + ':';
+  const labels = [];
+  let source = '', cursor = 0;
+  for (const [index, mention] of mentions.entries()) {
+    labels.push(text.slice(mention.start, mention.end));
+    source += text.slice(cursor, mention.start) + marker + index + '\uE001';
+    cursor = mention.end;
+  }
+  const body = renderMarkdown(source + text.slice(cursor));
+  const tokens = new RegExp(marker + '(\\d+)\uE001', 'gu');
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  const textNodes = [];
+  while (walker.nextNode()) textNodes.push(walker.currentNode);
+  for (const part of textNodes) {
+    const replacements = [];
+    let offset = 0;
+    for (const match of part.data.matchAll(tokens)) {
+      const { address } = mentions[Number(match[1])];
+      const label = labels[Number(match[1])];
+      const link = !part.parentElement.closest('code, a') && profileSession(address);
+      replacements.push(part.data.slice(offset, match.index), link
+        ? profileButton(address, label.slice(1), 'message-mention', label)
+        : label);
+      offset = match.index + match[0].length;
+    }
+    if (replacements.length) part.replaceWith(...replacements, part.data.slice(offset));
+  }
+  return body;
+}
+
 function messageRow(message, chat, continuation, localSender) {
   const authorName = nameFor(message.from, chat);
   const row = node('article', 'message-row');
@@ -980,12 +1138,14 @@ function messageRow(message, chat, continuation, localSender) {
   const human = authorKind(message) === 'human';
   if (!continuation || kind || human) {
     const heading = node('p', 'bubble-heading');
-    if (!continuation) heading.append(node('span', 'message-author', authorName));
+    if (!continuation) heading.append(profileSession(message.from)
+      ? profileButton(message.from, authorName, 'message-author profile-trigger', authorName)
+      : node('span', 'message-author', authorName));
     if (human) heading.append(node('span', 'message-client', 'Human'));
     if (kind) heading.append(node('span', 'message-kind', kind));
     bubble.append(heading);
   }
-  if (typeof message.body?.text === 'string') bubble.append(renderMarkdown(message.body.text));
+  if (typeof message.body?.text === 'string') bubble.append(renderMessageBody(message.body));
   if (message.attachments?.length) {
     const list = node('ul', 'attachments');
     list.setAttribute('aria-label', 'Attachments');
@@ -1216,6 +1376,11 @@ get('session-profile').addEventListener('click', event => {
   else if (button.dataset.chat) openChat(button.dataset.chat);
 });
 
+get('details-content').addEventListener('click', event => {
+  const button = event.target.closest('button[data-profile]');
+  if (button) openProfile(button.dataset.profile);
+});
+
 get('join-button').addEventListener('click', () => void joinSelectedGroup());
 composer.addEventListener('submit', event => {
   event.preventDefault();
@@ -1224,13 +1389,34 @@ composer.addEventListener('submit', event => {
 messageDraft.addEventListener('input', () => {
   const key = composer.dataset.draftKey;
   if (!key) return;
-  Object.assign(editDraft(key), { value: messageDraft.value, feedback: '', failed: false });
+  updateDraftText(editDraft(key), messageDraft.value);
   renderComposer();
 });
+messageDraft.addEventListener('focus', renderMentionMenu);
+messageDraft.addEventListener('click', renderMentionMenu);
+messageDraft.addEventListener('keyup', renderMentionMenu);
+messageDraft.addEventListener('blur', dismissMentionMenu);
+mentionSuggestions.addEventListener('mousedown', event => event.preventDefault());
+mentionSuggestions.addEventListener('click', event => {
+  const option = event.target.closest('[data-index]');
+  if (option) insertMention(Number(option.dataset.index));
+});
 messageDraft.addEventListener('keydown', event => {
-  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.isComposing) {
+  if (event.isComposing) return;
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
     event.preventDefault();
     composer.requestSubmit();
+  } else if (mentionMenu && ['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(event.key)) {
+    event.preventDefault();
+    if (event.key === 'Enter') insertMention(mentionMenu.index);
+    else if (event.key === 'Escape') {
+      dismissedMention = mentionMenu.context;
+      dismissMentionMenu();
+    } else {
+      const { index, options } = mentionMenu;
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      highlightMention((index + step + options.length) % options.length, true);
+    }
   }
 });
 
@@ -1250,7 +1436,9 @@ compact.addEventListener('change', () => {
 });
 
 historyContent.addEventListener('click', event => {
-  if (event.target.closest('#load-earlier')) void loadEarlier(state.thread);
+  const button = event.target.closest('button');
+  if (button?.dataset.profile) openProfile(button.dataset.profile);
+  else if (button?.id === 'load-earlier') void loadEarlier(state.thread);
 });
 
 historyPanel.addEventListener('scroll', () => {

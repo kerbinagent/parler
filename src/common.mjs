@@ -158,6 +158,26 @@ export function attachmentManifest(items = [], limits = LIMITS) {
   if (total > limits.messageBytes) fail('LIMIT_EXCEEDED', 'Combined attachment bytes exceed the per-message limit', 413);
   return result;
 }
+export function messageMentions(body, members) {
+  if (body.mentions === undefined) return;
+  if (!Array.isArray(body.mentions) || body.mentions.length > 32 || (members && !body.mentions.every(mention => members.includes(mention?.address)))) {
+    fail('INVALID_INPUT', 'Mentions must identify group participants');
+  }
+  let previousEnd = 0;
+  return body.mentions.map(mention => {
+    const { address: target, start, end } = mention ?? {};
+    address(target);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < previousEnd || end <= start + 1 || end > body.text.length) {
+      fail('INVALID_INPUT', 'Invalid message mention range');
+    }
+    const label = body.text.slice(start, end);
+    if (!label.startsWith('@')) fail('INVALID_INPUT', 'A mention must start with @');
+    cleanText(label.slice(1), 'mention label', 257);
+    previousEnd = end;
+    return { address: target, start, end };
+  });
+}
+
 export function validateEnvelope(input, limits = LIMITS) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('INVALID_INPUT', 'Invalid message envelope');
   if (Buffer.byteLength(JSON.stringify(input)) > limits.envelopeBytes) fail('LIMIT_EXCEEDED', 'Message envelope is too large', 413);
@@ -167,8 +187,9 @@ export function validateEnvelope(input, limits = LIMITS) {
   address(input.from); address(input.to);
   if (!['message', 'request', 'progress', 'result', 'error'].includes(input.kind)) fail('INVALID_INPUT', 'Invalid message kind');
   if (input.reply_to !== null && input.reply_to !== undefined) identifier(input.reply_to, 'reply_to');
+  let group;
   if (input.group !== undefined) {
-    const group = groupRoster(input.group);
+    group = groupRoster(input.group);
     if (input.conversation_id !== group.id || input.reply_to != null || input.from === input.to || !group.members.includes(input.from) || !group.members.includes(input.to)) {
       fail('INVALID_INPUT', 'Invalid group message routing');
     }
@@ -178,6 +199,7 @@ export function validateEnvelope(input, limits = LIMITS) {
   const created = Date.parse(input.created_at), expires = Date.parse(input.expires_at);
   if (!Number.isFinite(created) || !Number.isFinite(expires) || expires <= created || expires - created > DEFAULTS.maxTtlSeconds * 1000) fail('INVALID_INPUT', 'Invalid message timestamps or TTL');
   if (!input.body || typeof input.body !== 'object' || Array.isArray(input.body) || typeof input.body.text !== 'string') fail('INVALID_INPUT', 'Message body must contain text');
+  messageMentions(input.body, group?.members ?? []);
   attachmentManifest(input.attachments ?? [], limits);
   return input;
 }

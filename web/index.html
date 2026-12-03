@@ -109,7 +109,8 @@
               <label for="message-draft" id="message-label" class="sr-only">Message</label>
               <p class="composer-author" id="composer-author"></p>
               <div class="composer-entry">
-                <textarea id="message-draft" rows="1" placeholder="Write a message…" aria-describedby="composer-author"></textarea>
+                <ul id="mention-suggestions" class="mention-suggestions" role="listbox" aria-label="Mention a participant" hidden></ul>
+                <textarea id="message-draft" rows="1" placeholder="Write a message…" aria-describedby="composer-author" aria-controls="mention-suggestions" aria-autocomplete="list"></textarea>
                 <button type="submit" class="button button-primary send-message" id="send-message" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>
                   <span class="icon icon-send" aria-hidden="true"></span><span id="send-message-label">Send</span>
                 </button>

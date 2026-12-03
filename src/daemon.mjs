@@ -6,7 +6,7 @@ import { createReadStream, existsSync, readFileSync, unlinkSync, chmodSync, writ
 import { promises as fs } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
-import { AppError, PROTOCOL, VERSION, CONSOLE_OPERATOR_ID, MAX_RECEIVE_WAIT_SECONDS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, address, identifier, equalSecret, cleanText, groupRoster, canonicalJson, sessionPatch, validateEnvelope, validateAdmissionTime, attachmentManifest, privateEndpoint, fail } from './common.mjs';
+import { AppError, PROTOCOL, VERSION, CONSOLE_OPERATOR_ID, MAX_RECEIVE_WAIT_SECONDS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, address, identifier, equalSecret, cleanText, groupRoster, canonicalJson, sessionPatch, validateEnvelope, validateAdmissionTime, attachmentManifest, messageMentions, privateEndpoint, fail } from './common.mjs';
 import { loadConfig, saveConfig, privateDirectory, endpointFor, validateCertificate } from './config.mjs';
 import { Store } from './store.mjs';
 import { Groups } from './groups.mjs';
@@ -185,6 +185,7 @@ export async function startDaemon({
       if (roster.members.length < 2) fail('GROUP_EMPTY', 'Add a recipient before sending to this group', 409);
       if (envelope.conversation_id !== undefined && envelope.conversation_id !== roster.id) fail('INVALID_INPUT', 'Group messages must use the group conversation ID');
     }
+    messageMentions(envelope.body, roster?.members ?? []);
     return { roster, reservationId: reserveMessage(envelope, session, roster ? roster.members.length - 1 : 1) };
   }
 
@@ -345,13 +346,15 @@ export async function startDaemon({
   }
 
   async function sendConsoleMessage(input) {
-    if (Object.keys(input).some(key => !['to', 'group_id', 'text'].includes(key)) || typeof input.text !== 'string' || !input.text.trim()) {
+    if (Object.keys(input).some(key => !['to', 'group_id', 'text', 'mentions'].includes(key)) || typeof input.text !== 'string' || !input.text.trim()) {
       fail('INVALID_INPUT', 'Provide a destination and message text');
     }
     if (input.group_id !== undefined) consoleGroupId(input.group_id);
     const session = consoleOperator();
     if (input.to === session.address) fail('INVALID_INPUT', 'Choose another session');
-    const envelope = { to: input.to, group_id: input.group_id, kind: 'message', body: { text: input.text } };
+    const envelope = { to: input.to, group_id: input.group_id, kind: 'message', body: {
+      text: input.text, ...(input.mentions !== undefined && { mentions: input.mentions }),
+    } };
     const upload = await prepareOutgoing(envelope, session, { idOnly: true });
     await commitUpload({ ...upload, envelope, stagedAttachments: [] }, 'outbox', session);
     return { conversation_id: upload.roster ? groupConversationId(upload.roster.id) : directConversationId(session.address, envelope.to) };
