@@ -916,6 +916,62 @@ test('a signed-in console uses its stable human identity to join a local group a
   assert.equal(afterRestart.conversations.find(chat => chat.group_id === room.id).operator_joined, true);
 });
 
+function consoleUpload(node, input, files, headers = {}) {
+  const url = node.daemon.uiUrl;
+  const form = new FormData();
+  const attachments = files.map(({ id, filename, type, bytes, sha }) => ({
+    id, filename, media_type: type, size_bytes: bytes.length, sha256: sha ?? sha256(bytes),
+  }));
+  form.append('envelope', new Blob([JSON.stringify({ ...input, attachments })], { type: 'application/json' }), 'envelope.json');
+  for (const file of files) form.append('attachment:' + file.id, new Blob([file.bytes]), 'file');
+  return fetch(url + '/api/messages', { method: 'POST', headers: { ...headers, origin: url }, body: form });
+}
+
+test('the console sends pasted images and files, then serves retained bytes only to signed-in browsers', async t => {
+  const [node] = await fixture(t, 1);
+  const agent = await register(node, 'codex', 'Coding session');
+  const url = node.daemon.uiUrl;
+  const { headers } = await signInConsole(node);
+  const image = { id: randomUUID(), filename: 'pasted-image.png', type: 'image/png', bytes: Buffer.from('\x89PNG\r\n\x1a\nnot really pixels') };
+  const notes = { id: randomUUID(), filename: 'notes <draft>.html', type: 'text/html', bytes: Buffer.from('<script>alert(1)</script>') };
+
+  assert.equal((await consoleUpload(node, { to: agent.address, text: 'Unauthenticated' }, [image])).status, 401);
+  assert.equal((await consolePost(node, '/api/messages', { to: agent.address, text: 'JSON files', attachments: [] }, headers)).status, 201);
+  const corrupt = await consoleUpload(node, { to: agent.address, text: 'Corrupt' }, [{ ...image, sha: 'f'.repeat(64) }], headers);
+  assert.equal(corrupt.status, 400);
+  assert.equal((await consoleUpload(node, { to: agent.address, text: '   ' }, [], headers)).status, 400);
+
+  const sent = await consoleUpload(node, { to: agent.address, text: '' }, [image, notes], headers);
+  assert.equal(sent.status, 201);
+  const { conversation_id: chatId } = await sent.json();
+  const received = await waitFor(async () => {
+    const { messages } = await ok(node, 'GET', '/local/messages', undefined, agent.token);
+    return messages.find(message => message.attachments?.length) ?? false;
+  }, 'console attachments in the agent inbox');
+  assert.deepEqual(received.attachments.map(item => [item.filename, item.media_type, item.sha256]),
+    [[image.filename, 'image/png', sha256(image.bytes)], [notes.filename, 'text/html', sha256(notes.bytes)]]);
+
+  const history = await fetch(url + '/api/conversations/' + chatId, { headers }).then(response => response.json());
+  const shown = history.messages.find(message => message.attachments.length);
+  assert.deepEqual(shown.attachments.map(item => [item.filename, item.media_type, item.sha256]),
+    [[image.filename, 'image/png', sha256(image.bytes)], [notes.filename, 'text/html', sha256(notes.bytes)]]);
+  const overview = await fetch(url + '/api/overview', { headers }).then(response => response.json());
+  assert.equal(overview.conversations.find(chat => chat.id === chatId).last_message.text, '\u{1F4CE} ' + image.filename);
+
+  assert.equal((await fetch(url + '/api/attachments/' + sha256(image.bytes))).status, 401);
+  assert.equal((await fetch(url + '/api/attachments/' + 'a'.repeat(64), { headers })).status, 404);
+  const png = await fetch(url + '/api/attachments/' + sha256(image.bytes), { headers });
+  assert.equal(png.status, 200);
+  assert.equal(png.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await png.arrayBuffer()), image.bytes);
+  // Active content is never labelled as renderable and always downloads.
+  const html = await fetch(url + '/api/attachments/' + sha256(notes.bytes), { headers });
+  assert.equal(html.headers.get('content-type'), 'application/octet-stream');
+  assert.match(html.headers.get('content-disposition'), /^attachment; filename="notes <draft>.html"; filename\*=UTF-8''notes%20%3Cdraft%3E.html$/);
+  assert.match(html.headers.get('content-security-policy'), /default-src 'none'/);
+  assert.equal(node.daemon.store.stats().reserved_bytes, 0);
+});
+
 test('local mail works without the configured network interface and its listener recovers later', { timeout: 20_000 }, async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'parler-local-offline-'));
   const node = { stateDir: path.join(directory, 'state'), workspace: path.join(directory, 'work') };

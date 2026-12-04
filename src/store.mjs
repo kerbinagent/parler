@@ -540,6 +540,18 @@ export class Store {
     this.expireStatus(row);
     return this.receipt(row);
   }
+  // Retained attachment bytes are content-addressed; the console operator can
+  // already read every local conversation, so it may fetch any live blob.
+  attachmentBlob(hash) {
+    if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) fail('INVALID_INPUT', 'Invalid attachment hash');
+    const row = this.db.prepare('SELECT a.descriptor FROM attachments a JOIN messages m ON m.key=a.message_key WHERE a.hash=? AND m.retain>? LIMIT 1').get(hash, this.now());
+    if (!row) fail('NOT_FOUND', 'Attachment not found or retention ended', 404);
+    const path = join(this.blobDir, hash);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.isSymbolicLink()) fail('NOT_FOUND', 'Attachment not found or retention ended', 404);
+    const descriptor = parse(row.descriptor);
+    return { path, filename: descriptor.filename, media_type: descriptor.media_type, size_bytes: stat.size };
+  }
   attachment(id, messageId, attachmentId) {
     identifier(messageId, 'message id');
     const row = this.groupOutboxRows(id, messageId)[0] ?? this.findMessage(id, messageId);

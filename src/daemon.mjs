@@ -345,19 +345,62 @@ export async function startDaemon({
     return { group_id: joined.id };
   }
 
-  async function sendConsoleMessage(input) {
-    if (Object.keys(input).some(key => !['to', 'group_id', 'text', 'mentions'].includes(key)) || typeof input.text !== 'string' || !input.text.trim()) {
+  function consoleEnvelope(input, session) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)
+        || Object.keys(input).some(key => !['to', 'group_id', 'text', 'mentions', 'attachments'].includes(key)) || typeof input.text !== 'string') {
       fail('INVALID_INPUT', 'Provide a destination and message text');
     }
+    const attachments = attachmentManifest(input.attachments ?? [], config.limits);
+    if (!input.text.trim() && !attachments.length) fail('INVALID_INPUT', 'Provide message text or an attachment');
     if (input.group_id !== undefined) consoleGroupId(input.group_id);
-    const session = consoleOperator();
     if (input.to === session.address) fail('INVALID_INPUT', 'Choose another session');
-    const envelope = { to: input.to, group_id: input.group_id, kind: 'message', body: {
+    return { to: input.to, group_id: input.group_id, kind: 'message', body: {
       text: input.text, ...(input.mentions !== undefined && { mentions: input.mentions }),
-    } };
+    }, ...(attachments.length && { attachments }) };
+  }
+
+  function consoleReceipt(session, envelope, roster) {
+    return { conversation_id: roster ? groupConversationId(roster.id) : directConversationId(session.address, envelope.to) };
+  }
+
+  async function sendConsoleMessage(input) {
+    const session = consoleOperator();
+    const envelope = consoleEnvelope(input, session);
+    if (envelope.attachments) fail('INVALID_INPUT', 'Attachment-bearing messages require multipart bodies');
     const upload = await prepareOutgoing(envelope, session, { idOnly: true });
     await commitUpload({ ...upload, envelope, stagedAttachments: [] }, 'outbox', session);
-    return { conversation_id: upload.roster ? groupConversationId(upload.roster.id) : directConversationId(session.address, envelope.to) };
+    return consoleReceipt(session, envelope, upload.roster);
+  }
+
+  // Browser uploads stream each verified file into private staging; the
+  // message becomes visible only once every byte is hashed and committed.
+  async function sendConsoleUpload(request, { authorize }) {
+    const session = consoleOperator();
+    let envelope, roster, reservationId;
+    let upload;
+    try {
+      upload = await readMultipart(request, request.headers['content-type'] ?? '', {
+        stagingDir: store.stagingDir ?? join(stateDir, 'staging'), limits: config.limits,
+        reserve: async input => {
+          envelope = consoleEnvelope(input, session);
+          ({ roster, reservationId } = await prepareOutgoing(envelope, session, { idOnly: true }));
+          return reservationId;
+        },
+      });
+      // A sign-in code rotation can revoke the browser session mid-upload.
+      authorize();
+    } catch (error) {
+      const id = reservationId ?? error.reservationId;
+      if (id) { activeUploads.delete(id); store.releaseReservation(id); }
+      for (const item of upload?.stagedAttachments ?? []) await fs.rm(item.path, { force: true }).catch(() => {});
+      throw error;
+    }
+    await commitUpload({ ...upload, envelope, roster }, 'outbox', session);
+    return consoleReceipt(session, envelope, roster);
+  }
+
+  function consoleAttachment(hash) {
+    return store.attachmentBlob(hash);
   }
 
   function discoverySnapshot(peer, maxBytes = config.limits.snapshotBytes) {
@@ -767,7 +810,8 @@ export async function startDaemon({
       requestPeer, consolePeers: () => [...peerMap.values()].filter(permitsConsoleHistory),
     });
     webConsole = await startWebConsole({ overview: () => view.overview(consoleOperator({ readOnly: true })),
-      conversation: view.conversation, joinGroup: joinConsoleGroup, sendMessage: sendConsoleMessage, envelopeBytes: config.limits.envelopeBytes,
+      conversation: view.conversation, joinGroup: joinConsoleGroup, sendMessage: sendConsoleMessage,
+      sendUpload: sendConsoleUpload, attachment: consoleAttachment, envelopeBytes: config.limits.envelopeBytes,
     });
     if (codexWake) wakeWorker = createCodexWakeWorker({ stateDir, store, command: codexCommand });
     network = https.createServer({ key: readFileSync(join(stateDir, 'private.key')), cert: info.certificate, minVersion: 'TLSv1.2', maxHeaderSize: 16384 }, networkHandler);

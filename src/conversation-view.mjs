@@ -33,7 +33,11 @@ function messageView({ id, from, to, created_at, kind, status, body, attachments
   return {
     id, from, to, created_at, kind, ...(status && { status }), ...humanAuthor(from),
     body: { text: body.text, ...(mentions?.length && { mentions }) },
-    attachments: attachments.map(attachment => ({ filename: attachment.filename, size_bytes: attachment.size_bytes })),
+    attachments: attachments.map(attachment => ({
+      filename: attachment.filename, size_bytes: attachment.size_bytes,
+      ...(typeof attachment.sha256 === 'string' && ROOM_ID.test(attachment.sha256) && { sha256: attachment.sha256 }),
+      ...(typeof attachment.media_type === 'string' && attachment.media_type.length <= 128 && { media_type: attachment.media_type }),
+    })),
   };
 }
 
@@ -95,6 +99,10 @@ function validateHistoryMessage(value) {
   return { message, key: keyFor(message.created_at, message.from, message.id) };
 }
 
+// Attachment-only messages preview as their first file, like a messenger.
+const PREVIEW_SQL = `substr(coalesce(nullif(trim(json_extract(envelope,'$.body.text')),''),
+    CASE WHEN json_array_length(envelope,'$.attachments')>0 THEN '\u{1F4CE} ' || json_extract(envelope,'$.attachments[0].filename') END, ''),1,200)`;
+
 export function createConversationView({
   store, groups, label, peerLabel = () => undefined, consolePeers = () => [], requestPeer,
 }) {
@@ -102,11 +110,11 @@ export function createConversationView({
   const previews = store.db.prepare(`SELECT id, sender, json_extract(envelope,'$.to') AS recipient,
     json_extract(envelope,'$.group.id') AS group_id, json_extract(envelope,'$.group.title') AS group_title,
     json_extract(envelope,'$.group.message_id') AS logical_id, json_extract(envelope,'$.created_at') AS created_at,
-    substr(json_extract(envelope,'$.body.text'),1,200) AS preview
+    ${PREVIEW_SQL} AS preview
     FROM messages WHERE retain>? ORDER BY rowid DESC`);
   const groupPreviews = store.db.prepare(`SELECT sender, json_extract(envelope,'$.group.id') AS group_id,
     json_extract(envelope,'$.group.message_id') AS logical_id, json_extract(envelope,'$.created_at') AS created_at,
-    substr(json_extract(envelope,'$.body.text'),1,200) AS preview
+    ${PREVIEW_SQL} AS preview
     FROM messages WHERE retain>? AND json_type(envelope,'$.group')='object' ORDER BY rowid DESC`);
   const directPairs = store.db.prepare(`SELECT DISTINCT sender, json_extract(envelope,'$.to') AS recipient
     FROM messages WHERE retain>? AND json_type(envelope,'$.group') IS NULL`);

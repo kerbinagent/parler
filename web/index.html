@@ -100,6 +100,12 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.6v.1"/></svg>
           </button>
         </header>
+        <div class="drop-zone" id="drop-zone" aria-hidden="true" hidden>
+          <div class="drop-zone-inner">
+            <svg viewBox="0 0 24 24"><path d="M12 15.5V4M7.5 8.5 12 4l4.5 4.5M4.5 14.5v3a2.5 2.5 0 0 0 2.5 2.5h10a2.5 2.5 0 0 0 2.5-2.5v-3"/></svg>
+            <span>Drop files to send</span>
+          </div>
+        </div>
         <div class="conversation" id="conversation" hidden>
           <div class="history-scroll" id="history-scroll" aria-label="Messages" tabindex="0">
             <div class="history" id="history"></div>
@@ -125,8 +131,15 @@
               <div class="composer-entry">
                 <ul id="mention-suggestions" class="mention-suggestions" role="listbox" aria-label="Mention a participant" hidden></ul>
                 <div class="composer-input">
-                  <textarea id="message-draft" rows="1" placeholder="Message" aria-describedby="composer-author" aria-controls="mention-suggestions" aria-autocomplete="list"></textarea>
+                  <ul class="attachment-tray" id="attachment-tray" aria-label="Files to send" hidden></ul>
+                  <div class="composer-row">
+                    <textarea id="message-draft" rows="1" placeholder="Message" aria-describedby="composer-author" aria-controls="mention-suggestions" aria-autocomplete="list"></textarea>
+                    <button type="button" class="composer-attach" id="attach-button" aria-label="Attach files" title="Attach files">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20.2 11.4-8.1 8.1a5.3 5.3 0 0 1-7.5-7.5l8.4-8.4a3.5 3.5 0 0 1 5 5l-8.4 8.4a1.8 1.8 0 0 1-2.5-2.5l7.8-7.8"/></svg>
+                    </button>
+                  </div>
                 </div>
+                <input type="file" id="file-input" multiple hidden tabindex="-1">
                 <button type="submit" class="send-message" id="send-message" aria-keyshortcuts="Enter Control+Enter Meta+Enter" disabled>
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.4 20.4 20.85 12.92a1 1 0 0 0 0-1.84L3.4 3.6a.99.99 0 0 0-1.39.91L2 9.12c0 .5.37.93.87.99L17 12 2.87 13.88c-.5.07-.87.5-.87 1l.01 4.61c0 .71.73 1.2 1.39.91Z"/></svg>
                   <span id="send-message-label" class="sr-only">Send</span>

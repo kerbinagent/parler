@@ -1,7 +1,9 @@
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { createReadStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import { AppError, LIMITS, equalSecret, fail, sha256 } from './common.mjs';
 import { readJson } from './transport.mjs';
 
@@ -13,9 +15,11 @@ const ASSETS = new Map([
   ['/app.css', ['app.css', 'text/css; charset=utf-8']],
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
 ]);
+// Only inert raster formats are labelled as images; everything else downloads.
+const INLINE_IMAGES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp']);
 const RESPONSE_HEADERS = {
   'cache-control': 'no-store',
-  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   'cross-origin-opener-policy': 'same-origin',
   'cross-origin-resource-policy': 'same-origin',
   'referrer-policy': 'no-referrer',
@@ -45,7 +49,12 @@ function readConsoleJson(request, maxBytes) {
   return readJson(request, maxBytes);
 }
 
-export async function startWebConsole({ overview, conversation, joinGroup, sendMessage, envelopeBytes = LIMITS.envelopeBytes }) {
+function downloadName(name) {
+  const fallback = String(name ?? 'attachment').replace(/[^\x20-\x7e]|["\\]/g, '_') || 'attachment';
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(name ?? 'attachment')}`;
+}
+
+export async function startWebConsole({ overview, conversation, joinGroup, sendMessage, sendUpload, attachment, envelopeBytes = LIMITS.envelopeBytes }) {
   const sessions = new Set();
   const writes = new Map([
     ['/api/groups/join', { handle: joinGroup, status: 200 }],
@@ -113,6 +122,11 @@ export async function startWebConsole({ overview, conversation, joinGroup, sendM
         send(response, 204);
         return;
       }
+      if (method === 'POST' && route === '/api/messages' && sendUpload && /^multipart\/form-data(?:\s*;|$)/i.test(request.headers['content-type'] ?? '')) {
+        authenticate(request);
+        json(response, 201, await sendUpload(request, { authorize: () => authenticate(request) }));
+        return;
+      }
       const write = method === 'POST' ? writes.get(route) : undefined;
       if (write?.handle) {
         authenticate(request);
@@ -125,6 +139,17 @@ export async function startWebConsole({ overview, conversation, joinGroup, sendM
       if (method === 'GET' && route === '/api/overview') {
         authenticate(request);
         json(response, 200, await overview());
+        return;
+      }
+      const blob = /^\/api\/attachments\/([a-f0-9]{64})$/.exec(route);
+      if (method === 'GET' && blob && attachment) {
+        authenticate(request);
+        const item = await attachment(blob[1]);
+        const type = INLINE_IMAGES.has(String(item.media_type).split(';')[0].trim().toLowerCase())
+          ? String(item.media_type).split(';')[0].trim().toLowerCase() : 'application/octet-stream';
+        response.writeHead(200, { ...RESPONSE_HEADERS, 'content-type': type, 'content-length': item.size_bytes,
+          'content-disposition': downloadName(item.filename) });
+        await pipeline(createReadStream(item.path), response);
         return;
       }
       const match = /^\/api\/conversations\/([A-Za-z0-9_-]{1,160})$/.exec(route);

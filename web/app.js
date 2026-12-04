@@ -45,6 +45,12 @@ const state = {
   selectionKey: '',
   detailsKey: '',
 };
+const maxFiles = 8;
+const maxFileBytes = 10 * 1024 ** 2;
+const maxMessageBytes = 32 * 1024 ** 2;
+const inlineImages = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp']);
+const attachmentUrls = new Map();
+const trayInput = get('file-input');
 let pollTimer;
 let announcementFrame;
 let mentionMenu;
@@ -67,6 +73,8 @@ const iconPaths = {
   host: ['M4 4.5h16v6H4z', 'M4 13.5h16v6H4z', 'M7.5 7.5h.1', 'M7.5 16.5h.1'],
   presence: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z'],
   address: ['M5 9h15', 'M4 15h15', 'M10.5 3.5 8.5 20.5', 'M15.5 3.5l-2 17'],
+  download: ['M12 4v11.5', 'M7.5 11 12 15.5 16.5 11', 'M5 19.5h14'],
+  close: ['m6 6 12 12', 'M18 6 6 18'],
   task: ['M9 4.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-13a2 2 0 0 0-2-2h-2', 'M9 3.5h6v3H9z', 'M8.5 12h7', 'M8.5 16h5'],
 };
 
@@ -101,19 +109,102 @@ function saveSession(token) {
   } catch { /* The current tab can still use its in-memory session. */ }
 }
 
-async function request(path, { method = 'GET', body, token = state.token } = {}) {
+async function request(path, { method = 'GET', body, form, token = state.token } = {}) {
   const headers = {};
   if (token) headers.authorization = 'Bearer ' + token;
   if (body) headers['content-type'] = 'application/json';
   const response = await fetch(path, {
-    method, headers, body: body ? JSON.stringify(body) : undefined,
-    cache: 'no-store', referrerPolicy: 'same-origin', signal: AbortSignal.timeout(10000),
+    method, headers, body: form ?? (body ? JSON.stringify(body) : undefined),
+    cache: 'no-store', referrerPolicy: 'same-origin', signal: AbortSignal.timeout(form ? 120000 : 10000),
   });
   if (!response.ok) throw Object.assign(new Error('Request failed'), { status: response.status });
   return response.status === 204 ? null : response.json();
 }
 
+function mediaType(value) {
+  return typeof value === 'string' ? value.split(';')[0].trim().toLowerCase() : '';
+}
+
+// Attachment bytes need the console bearer token, so they load through fetch
+// into blob URLs that are cached per content hash and revoked on sign-out.
+function attachmentUrl(hash) {
+  if (!attachmentUrls.has(hash)) {
+    const loading = fetch('/api/attachments/' + hash, {
+      headers: { authorization: 'Bearer ' + state.token }, cache: 'no-store', referrerPolicy: 'same-origin',
+    }).then(response => {
+      if (!response.ok) throw Object.assign(new Error('Attachment unavailable'), { status: response.status });
+      return response.blob();
+    }).then(blob => URL.createObjectURL(blob));
+    loading.catch(error => { if (error.status !== 404) attachmentUrls.delete(hash); });
+    attachmentUrls.set(hash, loading);
+  }
+  return attachmentUrls.get(hash);
+}
+
+function releaseAttachments() {
+  for (const loading of attachmentUrls.values()) loading.then(url => URL.revokeObjectURL(url), () => {});
+  attachmentUrls.clear();
+  for (const draft of state.drafts.values()) clearDraftFiles(draft);
+  closeLightbox();
+}
+
+function clearDraftFiles(draft) {
+  for (const item of draft.files ?? []) if (item.url) URL.revokeObjectURL(item.url);
+  draft.files = [];
+}
+
+async function downloadAttachment(hash, name) {
+  try {
+    const link = document.createElement('a');
+    link.href = await attachmentUrl(hash);
+    link.download = name || 'attachment';
+    document.body.append(link);
+    link.click();
+    link.remove();
+  } catch { /* The file left retention or lives only on a paired host. */ }
+}
+
+let lightbox;
+function closeLightbox() {
+  if (!lightbox) return;
+  const { element, returnFocus } = lightbox;
+  lightbox = undefined;
+  element.remove();
+  returnFocus?.focus({ preventScroll: true });
+}
+
+async function openLightbox(hash, name, returnFocus) {
+  let url;
+  try { url = await attachmentUrl(hash); } catch { return; }
+  closeLightbox();
+  const element = node('div', 'lightbox');
+  element.setAttribute('role', 'dialog');
+  element.setAttribute('aria-modal', 'true');
+  element.setAttribute('aria-label', name || 'Image');
+  const image = node('img');
+  image.src = url;
+  image.alt = name || 'Image';
+  const bar = node('div', 'lightbox-bar');
+  for (const [action, label] of [['download', 'Download'], ['close', 'Close']]) {
+    const button = node('button', 'icon-button');
+    button.type = 'button';
+    button.dataset.action = action;
+    button.setAttribute('aria-label', label);
+    button.append(icon(action));
+    bar.append(button);
+  }
+  element.append(image, bar);
+  element.addEventListener('click', event => {
+    if (event.target.closest('[data-action="download"]')) void downloadAttachment(hash, name);
+    else closeLightbox();
+  });
+  document.body.append(element);
+  lightbox = { element, returnFocus };
+  bar.lastElementChild.focus();
+}
+
 function lock(message) {
+  releaseAttachments();
   state.epoch++;
   state.busy = false;
   state.refreshAgain = false;
@@ -751,13 +842,101 @@ function renderComposer(chat) {
     get('composer-author').textContent = 'Sending as ' + title + ' · Human';
     get('message-label').textContent = target.to ? 'Message ' + nameFor(target.to) : 'Message the group';
     messageDraft.placeholder = 'Message';
-    get('send-message').disabled = sending || !messageDraft.value.trim();
+    get('send-message').disabled = sending || (!messageDraft.value.trim() && !info?.files?.length);
+    get('attach-button').disabled = sending;
     get('send-message-label').textContent = sending ? 'Sending…' : 'Send';
   }
+  renderTray(canCompose ? info : undefined);
   const feedback = get('chat-feedback');
   feedback.dataset.failed = String(Boolean(info?.failed));
   feedback.textContent = info?.feedback || '';
   renderMentionMenu();
+}
+
+function renderTray(draft) {
+  const tray = get('attachment-tray');
+  const files = draft?.files ?? [];
+  const signature = JSON.stringify([composer.dataset.draftKey, files.map(item => item.id), draft?.pending]);
+  if (tray.dataset.signature === signature) return;
+  tray.dataset.signature = signature;
+  tray.hidden = !files.length;
+  tray.replaceChildren(...files.map(item => {
+    const entry = node('li', 'tray-item');
+    if (item.url) {
+      const image = node('img', 'tray-image');
+      image.src = item.url;
+      image.alt = item.name;
+      entry.append(image);
+    } else {
+      const card = node('div', 'tray-file');
+      const badge = node('span', 'attachment-icon');
+      badge.append(icon('file'));
+      const copy = node('span', 'attachment-copy');
+      copy.append(node('span', 'attachment-name', item.name), node('span', 'attachment-size', sizeLabel(item.file.size)));
+      card.append(badge, copy);
+      entry.append(card);
+    }
+    const remove = node('button', 'tray-remove');
+    remove.type = 'button';
+    remove.dataset.remove = item.id;
+    remove.disabled = Boolean(draft.pending);
+    remove.setAttribute('aria-label', 'Remove ' + item.name);
+    remove.append(icon('close'));
+    entry.append(remove);
+    return entry;
+  }));
+}
+
+function uploadName(file, pasted) {
+  let name = String(file.name || '');
+  if (pasted && (!name || /^image\.[a-z0-9]+$/iu.test(name))) {
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/gu, '-');
+    name = 'pasted-image-' + stamp + '.' + (mediaType(file.type).split('/')[1] || 'png').replace(/[^a-z0-9]/gu, '');
+  }
+  name = name.replace(/[\u0000-\u001f\u007f/\\]/gu, '_').trim();
+  if ([...name].length > 200) name = [...name].slice(-200).join('');
+  return !name || name === '.' || name === '..' ? 'attachment' : name;
+}
+
+function addFiles(files, { pasted = false } = {}) {
+  const target = actionTarget();
+  if (!target || target.needsJoin || !files.length) return;
+  const draft = editDraft(target.key);
+  if (draft.pending) return;
+  draft.files ??= [];
+  const problems = [];
+  for (const file of files) {
+    if (draft.files.length >= maxFiles) {
+      problems.push('You can send up to ' + maxFiles + ' files at once.');
+      break;
+    }
+    if (file.size > maxFileBytes) {
+      problems.push((file.name || 'That file') + ' is larger than 10 MB.');
+      continue;
+    }
+    draft.files.push({
+      id: crypto.randomUUID(), file, name: uploadName(file, pasted),
+      url: inlineImages.has(mediaType(file.type)) ? URL.createObjectURL(file) : '',
+    });
+  }
+  Object.assign(draft, { feedback: problems[0] ?? '', failed: problems.length > 0 });
+  renderComposer();
+  messageDraft.focus({ preventScroll: true });
+}
+
+function removeFile(id) {
+  const draft = state.drafts.get(composer.dataset.draftKey);
+  const index = draft?.files?.findIndex(item => item.id === id) ?? -1;
+  if (index < 0 || draft.pending) return;
+  const [item] = draft.files.splice(index, 1);
+  if (item.url) URL.revokeObjectURL(item.url);
+  renderComposer();
+  messageDraft.focus({ preventScroll: true });
+}
+
+async function sha256Hex(file) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
+  return [...digest].map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function startDirect(address) {
@@ -803,7 +982,8 @@ function sendError(error, action) {
     lock('Your browser session ended. Sign in with the reusable code.');
     return '';
   }
-  if (error.status === 413) return 'This message is too large. Shorten it and try again.';
+  if (error.status === 413) return 'This message or its files are too large. Remove something and try again.';
+  if (error.status === 507) return 'This host is out of attachment storage. Try again later.';
   if (error.status === 403) return action === 'join'
     ? 'Your human session needs an invitation to this group.'
     : 'Your human session cannot post to this conversation.';
@@ -841,25 +1021,41 @@ async function joinSelectedGroup() {
 
 async function sendSelectedMessage() {
   const target = actionTarget();
-  if (!target || target.needsJoin || !messageDraft.value.trim()) return;
+  if (!target || target.needsJoin) return;
   const draft = editDraft(target.key);
-  if (draft.pending) return;
+  const files = draft.files ?? [];
+  if (draft.pending || (!messageDraft.value.trim() && !files.length)) return;
   const text = messageDraft.value;
   const mentions = draft.mentions;
   const epoch = state.epoch;
+  if (files.reduce((sum, item) => sum + item.file.size, 0) > maxMessageBytes) {
+    Object.assign(draft, { feedback: 'Files in one message can total at most 32 MB.', failed: true });
+    renderComposer();
+    return;
+  }
   Object.assign(draft, { value: text, pending: 'send', feedback: '', failed: false });
   renderComposer();
   try {
     const destination = target.to ? { to: target.to } : { group_id: target.group_id };
-    const response = await request('/api/messages', { method: 'POST', body: { ...destination, text,
-      ...(target.group_id && mentions.length && { mentions }),
-    } });
+    const input = { ...destination, text, ...(target.group_id && mentions.length && { mentions }) };
+    let response;
+    if (files.length) {
+      const attachments = await Promise.all(files.map(async item => ({
+        id: item.id, filename: item.name, media_type: (mediaType(item.file.type) || 'application/octet-stream').slice(0, 128),
+        size_bytes: item.file.size, sha256: await sha256Hex(item.file),
+      })));
+      const form = new FormData();
+      form.append('envelope', new Blob([JSON.stringify({ ...input, attachments })], { type: 'application/json' }), 'envelope.json');
+      for (const item of files) form.append('attachment:' + item.id, item.file, 'file');
+      response = await request('/api/messages', { method: 'POST', form });
+    } else response = await request('/api/messages', { method: 'POST', body: input });
     if (epoch !== state.epoch) return;
     if (draft.value === text && draft.mentions === mentions) {
       draft.value = '';
       draft.mentions = [];
       if (composer.dataset.draftKey === target.key) messageDraft.value = '';
     }
+    if (draft.files === files) clearDraftFiles(draft);
     draft.feedback = 'Message queued.';
     if (target.to) markDirectSent(target.to, response?.conversation_id);
     if (actionTarget()?.key === target.key) {
@@ -1192,6 +1388,23 @@ function renderMessageBody({ text, mentions }) {
   return body;
 }
 
+function attachmentCard(attachment, hash) {
+  const name = attachment.filename || 'Attachment';
+  const card = node(hash ? 'button' : 'div', 'attachment');
+  if (hash) {
+    card.type = 'button';
+    card.dataset.download = hash;
+    card.dataset.filename = name;
+    card.setAttribute('aria-label', 'Download ' + name);
+  }
+  const badge = node('span', 'attachment-icon');
+  badge.append(icon(hash ? 'download' : 'file'));
+  const copy = node('span', 'attachment-copy');
+  copy.append(node('span', 'attachment-name', name), node('span', 'attachment-size', sizeLabel(attachment.size_bytes)));
+  card.append(badge, copy);
+  return card;
+}
+
 const statusIcons = new Map([
   ['queued', 'clock'], ['retry', 'clock'], ['persisted_remote', 'check'],
   ['acknowledged', 'checks'], ['expired', 'alert'], ['rejected', 'alert'],
@@ -1229,22 +1442,38 @@ function messageRow(message, chat, { first, last, own, showName, showAvatar }) {
     }
     bubble.append(heading);
   }
-  const body = typeof message.body?.text === 'string' ? renderMessageBody(message.body) : null;
-  if (body) bubble.append(body);
+  // Media leads and the text follows as its caption, as in messenger apps.
+  const body = typeof message.body?.text === 'string' && message.body.text.trim() ? renderMessageBody(message.body) : null;
   if (message.attachments?.length) {
     const list = node('ul', 'attachments');
     list.setAttribute('aria-label', 'Attachments');
     for (const attachment of message.attachments) {
-      const item = node('li', 'attachment');
-      const badge = node('span', 'attachment-icon');
-      badge.append(icon('file'));
-      const copy = node('span', 'attachment-copy');
-      copy.append(node('span', 'attachment-name', attachment.filename || 'Attachment'), node('span', 'attachment-size', sizeLabel(attachment.size_bytes)));
-      item.append(badge, copy);
+      const item = node('li');
+      const name = attachment.filename || 'Attachment';
+      const hash = typeof attachment.sha256 === 'string' && /^[a-f0-9]{64}$/.test(attachment.sha256) ? attachment.sha256 : '';
+      if (hash && inlineImages.has(mediaType(attachment.media_type))) {
+        const photo = node('button', 'attachment-photo');
+        photo.type = 'button';
+        photo.dataset.photo = hash;
+        photo.dataset.filename = name;
+        photo.setAttribute('aria-label', 'Open image ' + name);
+        const image = node('img');
+        image.alt = name;
+        image.decoding = 'async';
+        photo.append(image);
+        item.append(photo);
+        attachmentUrl(hash).then(url => {
+          // Keep the view pinned to the newest message as images gain height.
+          const pinned = nearLatest();
+          image.addEventListener('load', () => { if (pinned) historyPanel.scrollTop = historyPanel.scrollHeight; }, { once: true });
+          image.src = url;
+        }, () => item.replaceChildren(attachmentCard(attachment, '')));
+      } else item.append(attachmentCard(attachment, hash));
       list.append(item);
     }
     bubble.append(list);
   }
+  if (body) bubble.append(body);
   const metadata = node('div', 'message-meta');
   const date = dateFor(message.created_at);
   if (date) {
@@ -1265,7 +1494,7 @@ function messageRow(message, chat, { first, last, own, showName, showAvatar }) {
   }
   // Reserve room on the last text line so the time sits inside the bubble,
   // bottom-right, without overlapping the message.
-  const lastBlock = !message.attachments?.length && body?.lastElementChild;
+  const lastBlock = body?.lastElementChild;
   const inline = lastBlock?.tagName === 'P';
   const spacer = node(inline ? 'span' : 'div', 'meta-spacer');
   spacer.setAttribute('aria-hidden', 'true');
@@ -1507,6 +1736,51 @@ get('details-content').addEventListener('click', event => {
 });
 
 get('join-button').addEventListener('click', () => void joinSelectedGroup());
+get('attach-button').addEventListener('click', () => trayInput.click());
+trayInput.addEventListener('change', () => {
+  addFiles([...trayInput.files]);
+  trayInput.value = '';
+});
+get('attachment-tray').addEventListener('click', event => {
+  const button = event.target.closest('button[data-remove]');
+  if (button) removeFile(button.dataset.remove);
+});
+const carriesFiles = event => [...(event.dataTransfer?.types ?? [])].includes('Files');
+const canAttach = () => state.view === 'chats' && !composer.hidden;
+let dragDepth = 0;
+get('content').addEventListener('dragenter', event => {
+  if (!carriesFiles(event) || !canAttach()) return;
+  event.preventDefault();
+  dragDepth++;
+  get('drop-zone').hidden = false;
+});
+get('content').addEventListener('dragover', event => {
+  if (!carriesFiles(event) || !canAttach()) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'copy';
+});
+get('content').addEventListener('dragleave', event => {
+  if (!carriesFiles(event)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) get('drop-zone').hidden = true;
+});
+get('content').addEventListener('drop', event => {
+  dragDepth = 0;
+  get('drop-zone').hidden = true;
+  if (!carriesFiles(event) || !canAttach()) return;
+  event.preventDefault();
+  addFiles([...event.dataTransfer.files]);
+});
+// Dropping a file elsewhere must not navigate away from the console.
+document.addEventListener('dragover', event => { if (carriesFiles(event)) event.preventDefault(); });
+document.addEventListener('drop', event => { if (carriesFiles(event)) event.preventDefault(); });
+document.addEventListener('paste', event => {
+  const files = [...(event.clipboardData?.files ?? [])];
+  if (!files.length || !canAttach()) return;
+  if (event.target !== messageDraft && event.target.closest?.('input, textarea')) return;
+  addFiles(files, { pasted: true });
+  if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+});
 composer.addEventListener('submit', event => {
   event.preventDefault();
   void sendSelectedMessage();
@@ -1563,7 +1837,9 @@ compact.addEventListener('change', () => {
 
 historyContent.addEventListener('click', event => {
   const button = event.target.closest('button');
-  if (button?.dataset.profile) openProfile(button.dataset.profile);
+  if (button?.dataset.photo) void openLightbox(button.dataset.photo, button.dataset.filename, button);
+  else if (button?.dataset.download) void downloadAttachment(button.dataset.download, button.dataset.filename);
+  else if (button?.dataset.profile) openProfile(button.dataset.profile);
   else if (button?.id === 'load-earlier') void loadEarlier(state.thread);
 });
 
@@ -1586,6 +1862,10 @@ get('jump-latest').addEventListener('click', () => {
 
 document.addEventListener('keydown', event => {
   if (!state.overview) return;
+  if (event.key === 'Escape' && lightbox) {
+    closeLightbox();
+    return;
+  }
   if (event.key === 'Escape' && !get('menu').hidden) {
     setMenu(false);
     get('menu-toggle').focus();
