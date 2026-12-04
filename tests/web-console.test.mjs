@@ -42,7 +42,7 @@ test('the loopback console serves only its allowlisted assets and requires a bro
   const app = await consoleFixture(t, { overview: () => { visits++; return { sessions: [], conversations: [] }; } });
   assert.match(app.url, /^http:\/\/127\.0\.0\.1:[1-9][0-9]*$/);
   const token = app.issueToken();
-  for (const [route, type] of [['/', 'text/html'], ['/app.js', 'text/javascript'], ['/app.css', 'text/css']]) {
+  for (const [route, type] of [['/', 'text/html'], ['/app.js', 'text/javascript'], ['/app.css', 'text/css'], ['/favicon.svg', 'image/svg+xml']]) {
     const asset = await fetch(`${app.url}${route}`);
     assert.equal(asset.status, 200);
     assert.ok(asset.headers.get('content-type').startsWith(type));

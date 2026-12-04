@@ -2,69 +2,78 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f9fbf8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#212121" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="no-referrer">
   <title>Parler</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
   <script defer src="/app.js"></script>
 </head>
 <body>
   <main id="access" class="access" aria-labelledby="access-title">
-    <section class="access-card">
-      <span class="brand-mark" aria-hidden="true"></span>
+    <section class="access-panel">
+      <span class="brand-mark brand-mark-hero" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M12 3.5c-5 0-9 3.3-9 7.6 0 2.4 1.3 4.6 3.4 6l-.8 3.1c-.1.4.3.7.7.5l3.6-1.9c.7.1 1.4.2 2.1.2 5 0 9-3.4 9-7.7S17 3.5 12 3.5Z"/><circle cx="8" cy="11.2" r="1.25"/><circle cx="12" cy="11.2" r="1.25"/><circle cx="16" cy="11.2" r="1.25"/></svg>
+      </span>
       <h1 id="access-title">Parler</h1>
       <p id="access-message" class="access-message" role="status">Connecting to your daemon…</p>
       <form id="login-form" class="login-form" hidden>
-        <label for="login-code">Sign-in code</label>
-        <input id="login-code" type="password" maxlength="512" required autocomplete="off" autocapitalize="none" spellcheck="false">
-        <button id="login-submit" class="button button-primary" type="submit">Open Parler</button>
-        <p class="login-hint">Get your reusable sign-in link with <code>parler ui --link</code>.</p>
+        <div class="login-field">
+          <input id="login-code" type="password" maxlength="512" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder=" ">
+          <label for="login-code">Sign-in code</label>
+        </div>
+        <button id="login-submit" class="button button-primary button-block" type="submit">Open Parler</button>
+        <p class="login-hint">Get your reusable sign-in link with <code>parler ui --link</code></p>
       </form>
     </section>
   </main>
 
   <div id="workspace" class="workspace" data-pane="list" hidden>
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <span>Parler</span>
-      </div>
-      <div class="host-controls">
-        <p class="connection" id="connection" data-status="live" role="status">
-          <span class="connection-dot" aria-hidden="true"></span>
-          <span id="connection-state">Live</span>
-          <span class="host-divider" aria-hidden="true"></span>
-          <span id="host-name" class="host-name"></span>
-        </p>
-        <button id="logout" type="button" class="button button-quiet">Sign out</button>
-      </div>
-    </header>
-
     <div id="layout" class="layout">
       <aside id="sidebar" class="sidebar" aria-label="Parler navigation">
-        <div class="sidebar-top">
-          <div id="sections" class="sections" role="group" aria-label="Directory views">
-            <button id="chats-tab" class="section-button" type="button" aria-pressed="true">
-              <span class="icon icon-chat" aria-hidden="true"></span> Chats
-              <span id="chat-count" class="section-count"></span>
+        <header class="sidebar-header">
+          <div class="menu-anchor">
+            <button id="menu-toggle" class="icon-button" type="button" aria-label="Open menu" aria-haspopup="true" aria-expanded="false" aria-controls="menu">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h16M4 12h16M4 17.5h16"/></svg>
+              <span class="menu-alert" aria-hidden="true"></span>
             </button>
-            <button id="sessions-tab" class="section-button" type="button" aria-pressed="false">
-              <span class="icon icon-people" aria-hidden="true"></span> Sessions
-              <span id="session-count" class="section-count"></span>
-            </button>
+            <div id="menu" class="menu" hidden>
+              <div class="menu-host">
+                <span class="brand-mark" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 3.5c-5 0-9 3.3-9 7.6 0 2.4 1.3 4.6 3.4 6l-.8 3.1c-.1.4.3.7.7.5l3.6-1.9c.7.1 1.4.2 2.1.2 5 0 9-3.4 9-7.7S17 3.5 12 3.5Z"/><circle cx="8" cy="11.2" r="1.25"/><circle cx="12" cy="11.2" r="1.25"/><circle cx="16" cy="11.2" r="1.25"/></svg>
+                </span>
+                <span class="menu-host-copy">
+                  <span id="host-name" class="host-name"></span>
+                  <span class="connection" id="connection" data-status="live" role="status">
+                    <span class="connection-dot" aria-hidden="true"></span>
+                    <span id="connection-state">Live</span>
+                  </span>
+                </span>
+              </div>
+              <button id="logout" type="button" class="menu-item">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 20.5H6a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2h3.5M15.5 16.5 20 12l-4.5-4.5M20 12H9"/></svg>
+                Sign out
+              </button>
+            </div>
           </div>
           <label class="search-field">
-            <span class="icon icon-search" aria-hidden="true"></span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.4-4.4"/></svg>
             <span class="sr-only" id="search-label">Search chats</span>
-            <input type="search" id="search" aria-labelledby="search-label" autocomplete="off" placeholder="Search chats">
+            <input type="search" id="search" aria-labelledby="search-label" autocomplete="off" placeholder="Search">
           </label>
-          <div id="chat-filters" class="filters" role="group" aria-label="Chat type">
-            <button class="filter-button" type="button" data-filter="all" aria-pressed="true">All</button>
-            <button class="filter-button" type="button" data-filter="group" aria-pressed="false">Groups</button>
-            <button class="filter-button" type="button" data-filter="direct" aria-pressed="false">Direct</button>
-          </div>
-        </div>
+        </header>
+        <p id="connection-banner" class="connection-banner" role="status" hidden>
+          <span class="spinner" aria-hidden="true"></span> Reconnecting…
+        </p>
+        <nav id="chat-filters" class="folders" aria-label="Chat folders">
+          <button class="folder" type="button" data-filter="all" aria-pressed="true"><span>All chats</span></button>
+          <button class="folder" type="button" data-filter="group" aria-pressed="false"><span>Groups</span></button>
+          <button class="folder" type="button" data-filter="direct" aria-pressed="false"><span>Direct</span></button>
+          <button class="folder" type="button" id="sessions-tab" data-view="sessions" aria-pressed="false"><span>Sessions</span></button>
+        </nav>
         <div class="list-scroll" id="list-scroll">
           <ul class="directory-list" id="directory"></ul>
           <p class="list-empty" id="list-empty" hidden></p>
@@ -73,31 +82,36 @@
 
       <main class="content" id="content" aria-labelledby="content-title">
         <div class="empty-content" id="content-empty">
-          <span class="empty-art" aria-hidden="true"></span>
-          <h1 id="content-title">Your conversations</h1>
-          <p id="content-empty-caption">Choose a chat to see its messages.</p>
+          <h1 id="content-title" class="sr-only">Your conversations</h1>
+          <p id="content-empty-caption" class="service-pill">Select a chat to start messaging</p>
         </div>
-        <header class="content-header" id="content-header" hidden>
-          <button class="button button-quiet mobile-back" id="back" type="button" aria-label="Back to directory">
-            <span class="icon icon-back" aria-hidden="true"></span> Back
+        <header class="chat-header" id="content-header" hidden>
+          <button class="icon-button mobile-back" id="back" type="button" aria-label="Back to chats">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 12h-15M11 5l-7 7 7 7"/></svg>
           </button>
-          <div class="heading-avatar" id="heading-avatar"></div>
-          <div class="heading-text">
-            <h1 id="selection-name"></h1>
-            <p id="selection-subtitle"></p>
+          <div class="chat-header-info" id="header-info">
+            <div class="heading-avatar" id="heading-avatar"></div>
+            <div class="heading-text">
+              <h1 id="selection-name"></h1>
+              <p id="selection-subtitle"></p>
+            </div>
           </div>
-          <button type="button" id="details-toggle" class="button button-quiet details-toggle" aria-controls="details" aria-expanded="false">
-            <span class="icon icon-info" aria-hidden="true"></span> Details
+          <button type="button" id="details-toggle" class="icon-button details-toggle" aria-label="Details" aria-controls="details" aria-expanded="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.6v.1"/></svg>
           </button>
         </header>
         <div class="conversation" id="conversation" hidden>
           <div class="history-scroll" id="history-scroll" aria-label="Messages" tabindex="0">
             <div class="history" id="history"></div>
           </div>
-          <button type="button" class="button button-primary latest-button" id="jump-latest" hidden>Jump to latest</button>
+          <button type="button" class="jump-latest" id="jump-latest" aria-label="Jump to latest" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9.5 6 6 6-6"/></svg>
+            <span class="jump-badge" id="jump-badge"></span>
+          </button>
         </div>
         <section class="chat-controls" id="chat-controls" aria-label="Conversation actions" hidden>
           <div class="chat-controls-inner">
+            <p class="chat-feedback" id="chat-feedback" role="status"></p>
             <div class="join-group" id="join-group" hidden>
               <div class="join-copy">
                 <p class="join-title" id="join-title"></p>
@@ -107,16 +121,18 @@
             </div>
             <form class="composer" id="composer" hidden>
               <label for="message-draft" id="message-label" class="sr-only">Message</label>
-              <p class="composer-author" id="composer-author"></p>
+              <p class="sr-only" id="composer-author"></p>
               <div class="composer-entry">
                 <ul id="mention-suggestions" class="mention-suggestions" role="listbox" aria-label="Mention a participant" hidden></ul>
-                <textarea id="message-draft" rows="1" placeholder="Write a message…" aria-describedby="composer-author" aria-controls="mention-suggestions" aria-autocomplete="list"></textarea>
-                <button type="submit" class="button button-primary send-message" id="send-message" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>
-                  <span class="icon icon-send" aria-hidden="true"></span><span id="send-message-label">Send</span>
+                <div class="composer-input">
+                  <textarea id="message-draft" rows="1" placeholder="Message" aria-describedby="composer-author" aria-controls="mention-suggestions" aria-autocomplete="list"></textarea>
+                </div>
+                <button type="submit" class="send-message" id="send-message" aria-keyshortcuts="Enter Control+Enter Meta+Enter" disabled>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.4 20.4 20.85 12.92a1 1 0 0 0 0-1.84L3.4 3.6a.99.99 0 0 0-1.39.91L2 9.12c0 .5.37.93.87.99L17 12 2.87 13.88c-.5.07-.87.5-.87 1l.01 4.61c0 .71.73 1.2 1.39.91Z"/></svg>
+                  <span id="send-message-label" class="sr-only">Send</span>
                 </button>
               </div>
             </form>
-            <p class="chat-feedback" id="chat-feedback" role="status"></p>
           </div>
         </section>
         <div class="session-profile" id="session-profile" hidden></div>
@@ -125,10 +141,10 @@
       <div id="details-backdrop" class="details-backdrop" hidden></div>
       <aside class="details" id="details" aria-labelledby="details-title" hidden>
         <header class="details-header">
-          <h2 id="details-title">Chat details</h2>
-          <button id="details-close" class="button button-icon" type="button" aria-label="Close details">
-            <span class="icon icon-close" aria-hidden="true"></span>
+          <button id="details-close" class="icon-button" type="button" aria-label="Close details">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
           </button>
+          <h2 id="details-title">Chat info</h2>
         </header>
         <div class="details-content" id="details-content"></div>
       </aside>

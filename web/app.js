@@ -57,10 +57,35 @@ function node(tag, className, content) {
   return result;
 }
 
+const iconPaths = {
+  file: ['M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z', 'M14 3v5h5'],
+  check: ['M5 12.5 9.5 17 19 7.5'],
+  checks: ['M1.5 12.5 6 17l9.5-9.5', 'M11.5 16l1 1L22 7.5'],
+  clock: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z', 'M12 7.5V12l3 2'],
+  alert: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z', 'M12 7.5v5.5', 'M12 16.4v.1'],
+  client: ['M4 17.5 10 12 4 6.5', 'M12.5 18.5H20'],
+  host: ['M4 4.5h16v6H4z', 'M4 13.5h16v6H4z', 'M7.5 7.5h.1', 'M7.5 16.5h.1'],
+  presence: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z'],
+  address: ['M5 9h15', 'M4 15h15', 'M10.5 3.5 8.5 20.5', 'M15.5 3.5l-2 17'],
+  task: ['M9 4.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-13a2 2 0 0 0-2-2h-2', 'M9 3.5h6v3H9z', 'M8.5 12h7', 'M8.5 16h5'],
+};
+
 function icon(name) {
-  const result = node('span', 'icon icon-' + name);
-  result.setAttribute('aria-hidden', 'true');
-  return result;
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const data of iconPaths[name] ?? []) {
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', data);
+    svg.append(path);
+  }
+  return svg;
+}
+
+function tone(identity) {
+  let shade = 0;
+  for (const letter of identity) shade = (shade * 31 + letter.codePointAt(0)) % 7;
+  return String(shade);
 }
 
 function readSession() {
@@ -97,6 +122,7 @@ function lock(message) {
   cancelAnimationFrame(announcementFrame);
   workspace.hidden = true;
   workspace.dataset.pane = 'list';
+  setMenu(false);
   state.overview = null;
   state.sessions.clear();
   state.directDrafts.clear();
@@ -147,7 +173,14 @@ async function signIn(token) {
 
 function setConnection(retrying) {
   get('connection').dataset.status = retrying ? 'retrying' : 'live';
-  get('connection-state').textContent = retrying ? 'Reconnecting' : 'Live';
+  get('connection-state').textContent = retrying ? 'Reconnecting…' : 'Connected';
+  get('connection-banner').hidden = !retrying;
+  workspace.dataset.connection = retrying ? 'retrying' : 'live';
+}
+
+function setMenu(open) {
+  get('menu').hidden = !open;
+  get('menu-toggle').setAttribute('aria-expanded', String(open));
 }
 
 function queueRefresh() {
@@ -228,6 +261,10 @@ function clientDisplay(session) {
   return clients.get(session?.client_kind) ?? 'Agent';
 }
 
+function presenceAccent(session) {
+  return session?.presence === 'online' && session.address !== state.overview?.operator?.address;
+}
+
 function presenceDisplay(session) {
   if (session?.presence === 'closed') return 'Closed';
   if (session?.address && session.address === state.overview?.operator?.address) return 'You';
@@ -257,16 +294,11 @@ function listTime(timestamp) {
 }
 
 function avatar(title, { identity = title, size = '', group = false, presence } = {}) {
-  const children = title.trim().split(/[\s_/]+/u).filter(Boolean).slice(0, 2);
-  const initials = children.map(part => [...part][0]?.toUpperCase()).join('').slice(0, 4) || '•';
-  const result = node('span', 'avatar' + (size ? ' avatar-' + size : ''), group ? undefined : initials);
-  let shade = 0;
-  for (const letter of identity) shade = (shade * 31 + letter.codePointAt(0)) % 6;
-  result.dataset.tone = String(shade);
-  if (group) {
-    result.dataset.group = 'true';
-    result.append(icon('people'));
-  }
+  const children = title.trim().split(/[\s_/·-]+/u).filter(part => /[\p{L}\p{N}]/u.test(part)).slice(0, 2);
+  const initials = children.map(part => [...part.replace(/^[^\p{L}\p{N}]+/u, '')][0]?.toUpperCase()).join('') || '•';
+  const result = node('span', 'avatar' + (size ? ' avatar-' + size : ''), initials);
+  result.dataset.tone = tone(identity);
+  if (group) result.dataset.group = 'true';
   if (presence) result.dataset.presence = presence;
   result.setAttribute('aria-hidden', 'true');
   return result;
@@ -299,6 +331,14 @@ function displayChatTitle(chat) {
   return state.sessions.get(recipient)?.title || chat.title || recipient || 'Conversation';
 }
 
+function plainPreview(text) {
+  if (typeof text !== 'string') return '';
+  return text.replace(/^ {0,3}(?:#{1,6}[ \t]+|>[ \t]?|[-+*][ \t]+(?:\[[ xX]\][ \t]+)?)/gmu, '')
+    .replace(/(\*\*|__|~~|\x60+)/gu, '')
+    .replace(/!?\[([^\]\n]+)\]\([^)\n]*\)/gu, '$1')
+    .replace(/\s+/gu, ' ').trim();
+}
+
 function listContent() {
   const words = search.value.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
   const sessionView = state.view === 'sessions';
@@ -308,25 +348,29 @@ function listContent() {
     if (!sessionView && state.filter !== 'all' && item.kind !== state.filter) continue;
     const key = sessionView ? item.address : item.id;
     const title = sessionView ? item.title || item.address : displayChatTitle(item);
-    const preview = item.last_message?.text?.trim();
+    const preview = plainPreview(item.last_message?.text);
     let subtitle = 'Direct chat';
+    let author = '';
+    let accent = false;
     if (sessionView) {
-      subtitle = clientDisplay(item) + (item.host_label ? ' · ' + item.host_label : '') + ' · ' + presenceDisplay(item);
+      subtitle = presenceDisplay(item) + ' · ' + clientDisplay(item) + (item.host_label ? ' · ' + item.host_label : '');
+      accent = presenceAccent(item);
     } else if (item.draft) subtitle = 'New direct message';
-    else if (item.kind === 'group' && item.membership === 'discoverable') subtitle = item.operator_joined ? 'Joined group' : 'Discoverable group';
+    else if (item.kind === 'group' && item.membership === 'discoverable' && !preview) subtitle = item.operator_joined ? 'Joined group' : 'Discoverable group';
     else if (preview) {
       const from = item.last_message.from;
-      const humanLabel = authorKind(item.last_message) === 'human' ? ' (Human)' : '';
-      subtitle = nameFor(from, item) + humanLabel + ' · ' + preview;
+      subtitle = preview;
+      if (from === state.overview?.operator?.address) author = 'You';
+      else if (from !== directRecipient(item)) author = nameFor(from, item) + (authorKind(item.last_message) === 'human' ? ' (Human)' : '');
     }
-    else if (item.kind === 'group') subtitle = (item.members?.length ?? 0) + ' participants';
+    else if (item.kind === 'group') subtitle = (item.members?.length ?? 0) + ' members';
     const extra = sessionView
       ? [item.task_summary, item.address]
       : (item.members ?? []).map(member => nameFor(member, item));
-    const haystack = [title, subtitle, ...extra].join(' ').toLocaleLowerCase();
+    const haystack = [title, author, subtitle, ...extra].join(' ').toLocaleLowerCase();
     if (!words.every(word => haystack.includes(word))) continue;
     rows.push({
-      key, title, subtitle,
+      key, title, subtitle, author, accent,
       time: sessionView ? '' : listTime(item.updated_at || item.last_message?.created_at),
       group: item.kind === 'group',
       presence: sessionView ? item.presence : undefined,
@@ -339,16 +383,11 @@ function listContent() {
 function renderDirectory() {
   if (!state.overview) return;
   const sessionView = state.view === 'sessions';
-  get('chats-tab').setAttribute('aria-pressed', String(!sessionView));
-  get('sessions-tab').setAttribute('aria-pressed', String(sessionView));
-  get('chat-count').textContent = String(chatList().length);
-  get('session-count').textContent = String(state.sessions.size);
-  get('chat-filters').hidden = sessionView;
   const searchLabel = sessionView ? 'Search sessions' : 'Search chats';
-  search.placeholder = searchLabel;
   get('search-label').textContent = searchLabel;
-  for (const filter of get('chat-filters').querySelectorAll('button')) {
-    filter.setAttribute('aria-pressed', String(filter.dataset.filter === state.filter));
+  for (const folder of get('chat-filters').querySelectorAll('button')) {
+    const pressed = folder.dataset.view === 'sessions' ? sessionView : !sessionView && folder.dataset.filter === state.filter;
+    folder.setAttribute('aria-pressed', String(pressed));
   }
   const rows = listContent();
   const caption = search.value.trim() ? 'No matches.' : sessionView ? 'No enrolled sessions.' :
@@ -371,7 +410,11 @@ function renderDirectory() {
     const heading = node('span', 'row-line');
     heading.append(node('span', 'row-title', row.title));
     if (row.time) heading.append(node('span', 'row-time', row.time));
-    copy.append(heading, node('span', 'row-description', row.subtitle));
+    const description = node('span', 'row-description');
+    if (row.author) description.append(node('span', 'row-author', row.author + ': '));
+    description.append(row.subtitle);
+    if (row.accent) description.dataset.accent = 'true';
+    copy.append(heading, description);
     button.append(avatar(row.title, { identity: row.key, group: row.group, presence: row.presence }), copy);
     entry.append(button);
     fragment.append(entry);
@@ -388,10 +431,17 @@ function selectedChat() {
 }
 
 function chatSummary(chat) {
-  if (chat.kind !== 'group') return chat.draft ? 'New direct message' : 'Direct chat';
-  const label = chat.membership === 'discoverable' && !chat.operator_joined ? 'Discoverable group' : 'Group';
+  if (chat.kind !== 'group') {
+    const recipient = state.sessions.get(directRecipient(chat));
+    if (recipient) return { text: presenceDisplay(recipient).toLocaleLowerCase(), accent: presenceAccent(recipient) };
+    return { text: chat.draft ? 'new direct message' : 'private chat between agents', accent: false };
+  }
   const count = chat.members?.length ?? 0;
-  return label + ' · ' + count + (count === 1 ? ' participant' : ' participants');
+  const online = (chat.members ?? []).filter(member => presenceAccent(state.sessions.get(member))).length;
+  let text = count + (count === 1 ? ' member' : ' members');
+  if (online) text += ', ' + online + ' online';
+  if (chat.membership === 'discoverable' && !chat.operator_joined) text = 'discoverable group · ' + text;
+  return { text, accent: false };
 }
 
 function renderSelection() {
@@ -415,15 +465,19 @@ function renderSelection() {
   }
   const identity = showingChat ? selected.id : selected.address;
   const title = showingChat ? displayChatTitle(selected) : selected.title || selected.address;
-  const subtitle = showingChat ? chatSummary(selected) : clientDisplay(selected) + ' · ' + presenceDisplay(selected);
+  const summary = showingChat ? chatSummary(selected)
+    : { text: presenceDisplay(selected).toLocaleLowerCase() + ' · ' + clientDisplay(selected), accent: presenceAccent(selected) };
+  const subtitle = summary.text;
   const profileChats = showingChat ? [] : chatList().filter(chat => chat.members?.includes(identity));
   const signature = JSON.stringify([state.view, identity, title, subtitle, !showingChat && selected,
     !showingChat && canMessage(selected), profileChats.map(chat => [chat.id, displayChatTitle(chat)])]);
   if (state.selectionKey !== signature) {
     state.selectionKey = signature;
-    get('heading-avatar').replaceChildren(avatar(title, { identity, group: selected.kind === 'group', presence: selected.presence }));
+    const presence = showingChat ? state.sessions.get(directRecipient(selected))?.presence : selected.presence;
+    get('heading-avatar').replaceChildren(avatar(title, { identity, size: 'medium', group: selected.kind === 'group', presence }));
     get('selection-name').textContent = title;
     get('selection-subtitle').textContent = subtitle;
+    get('selection-subtitle').dataset.accent = String(summary.accent);
     if (!showingChat) renderProfile(selected, profileChats);
   }
   if (showingChat && state.thread?.id !== selected.id) {
@@ -435,55 +489,60 @@ function renderSelection() {
   renderComposer(showingChat ? selected : null);
 }
 
-function rowForField(list, label, value, mono = false) {
+function infoRow(list, iconName, label, value, mono = false) {
   if (!value) return;
-  const row = node('div', 'profile-field');
+  const row = node('div', 'info-row');
   if (mono) row.dataset.mono = 'true';
-  row.append(node('dt', '', label), node('dd', '', value));
+  const copy = node('div', 'info-copy');
+  copy.append(node('span', 'info-value', value), node('span', 'info-label', label));
+  row.append(icon(iconName), copy);
   list.append(row);
 }
 
 function renderProfile(session, chats) {
   const profile = get('session-profile');
-  const info = node('section', 'profile-card');
-  const fields = node('dl', 'profile-fields');
-  rowForField(fields, 'Client', clientDisplay(session));
-  rowForField(fields, 'Presence', presenceDisplay(session));
-  rowForField(fields, 'Host', session.host_label || (session.address.split('/')[0] === state.overview.node_id ? state.overview.label : 'Paired host'));
-  rowForField(fields, 'Address', session.address, true);
-  const heading = node('div', 'profile-card-heading');
-  heading.append(node('h2', '', 'Session details'));
+  const column = node('div', 'profile-column');
+  const title = session.title || session.address;
+  const hero = node('section', 'profile-card profile-hero');
+  const status = node('p', '', presenceDisplay(session).toLocaleLowerCase());
+  status.dataset.accent = String(presenceAccent(session));
+  hero.append(avatar(title, { identity: session.address, size: 'large', presence: session.presence }), node('h2', '', title), status);
   if (canMessage(session)) {
-    const message = node('button', 'button button-primary', 'Message');
+    const message = node('button', 'button button-primary', 'Send message');
     message.type = 'button';
     message.dataset.messageTo = session.address;
     message.setAttribute('aria-label', 'Message ' + nameFor(session.address));
-    heading.append(message);
+    hero.append(message);
   }
-  info.append(heading, fields);
-  const cards = [info];
-  if (session.task_summary) {
-    const task = node('section', 'profile-card');
-    task.append(node('h2', '', 'Current task'), node('p', '', session.task_summary));
-    cards.push(task);
-  }
+  const info = node('section', 'profile-card');
+  info.setAttribute('aria-label', 'Session details');
+  infoRow(info, 'task', 'Current task', session.task_summary);
+  infoRow(info, 'client', 'Client', clientDisplay(session));
+  infoRow(info, 'host', 'Host', session.host_label || (session.address.split('/')[0] === state.overview.node_id ? state.overview.label : 'Paired host'));
+  infoRow(info, 'presence', 'Presence', presenceDisplay(session));
+  infoRow(info, 'address', 'Address', session.address, true);
   const active = node('section', 'profile-card');
-  active.append(node('h2', '', 'Conversations'));
-  if (!chats.length) active.append(node('p', '', 'No conversations yet.'));
+  active.append(node('h2', 'detail-heading', 'Conversations'));
+  if (!chats.length) active.append(node('p', 'profile-empty', 'No conversations yet.'));
   else {
-    const list = node('ul', 'profile-links');
+    const list = node('ul', 'member-list');
     for (const chat of chats) {
       const entry = node('li');
-      const button = node('button', 'button button-quiet profile-link', displayChatTitle(chat));
+      const name = displayChatTitle(chat);
+      const button = node('button', 'member');
       button.type = 'button';
       button.dataset.chat = chat.id;
+      const copy = node('span', 'member-copy');
+      const summary = chatSummary(chat);
+      copy.append(node('span', 'member-name', name), node('span', 'member-subtitle', chat.kind === 'group' ? summary.text : 'direct chat'));
+      button.append(avatar(name, { identity: chat.id, size: 'medium', group: chat.kind === 'group' }), copy);
       entry.append(button);
       list.append(entry);
     }
     active.append(list);
   }
-  cards.push(active);
-  profile.replaceChildren(...cards);
+  column.append(hero, info, active);
+  profile.replaceChildren(column);
 }
 
 function updateDetails(chat) {
@@ -500,31 +559,40 @@ function updateDetails(chat) {
 
   const members = (chat.members ?? []).map(member => {
     const session = state.sessions.get(member);
-    return { member, name: nameFor(member, chat), presence: session?.presence,
-      detail: session ? clientDisplay(session) + ' · ' + presenceDisplay(session) : 'Session' };
+    return { member, name: nameFor(member, chat), presence: session?.presence, accent: presenceAccent(session),
+      detail: session ? presenceDisplay(session).toLocaleLowerCase() + ' · ' + clientDisplay(session) : 'session' };
   });
   const title = displayChatTitle(chat);
-  const signature = JSON.stringify([chat.id, title, chat.kind, chat.message_count, members]);
+  const overview = chatSummary(chat);
+  const signature = JSON.stringify([chat.id, title, chat.kind, chat.message_count, overview, members]);
   if (signature === state.detailsKey) return;
   state.detailsKey = signature;
-  get('details-title').textContent = chat.kind === 'group' ? 'Group details' : 'Chat details';
+  get('details-title').textContent = chat.kind === 'group' ? 'Group info' : 'Chat info';
   const summary = node('section', 'detail-summary');
-  summary.append(avatar(title, { identity: chat.id, size: 'large', group: chat.kind === 'group' }), node('h3', '', title));
+  const presence = state.sessions.get(directRecipient(chat))?.presence;
+  summary.append(avatar(title, { identity: chat.id, size: 'large', group: chat.kind === 'group', presence }), node('h3', '', title));
+  const facts = [overview.text];
   if (Number.isSafeInteger(chat.message_count)) {
     const count = chat.message_count;
-    summary.append(node('p', '', count + (count === 1 ? ' message' : ' messages')));
+    facts.push(count + (count === 1 ? ' message' : ' messages'));
   }
+  summary.append(node('p', '', facts.join(' · ')));
+  const section = node('section', 'detail-section');
   const list = node('ul', 'member-list');
   for (const member of members) {
     const entry = node('li');
     const button = profileButton(member.member, member.name, 'member');
     const text = node('span', 'member-copy');
-    text.append(node('span', 'member-name', member.name), node('span', 'member-subtitle', member.detail));
-    button.append(avatar(member.name, { identity: member.member, size: 'small', presence: member.presence }), text);
+    const detail = node('span', 'member-subtitle', member.detail);
+    detail.dataset.accent = String(member.accent);
+    text.append(node('span', 'member-name', member.name), detail);
+    button.append(avatar(member.name, { identity: member.member, size: 'medium', presence: member.presence }), text);
     entry.append(button);
     list.append(entry);
   }
-  get('details-content').replaceChildren(summary, node('h3', 'detail-heading', 'Participants'), list);
+  const count = members.length;
+  section.append(node('h3', 'detail-heading', count + (count === 1 ? ' member' : ' members')), list);
+  get('details-content').replaceChildren(summary, section);
 }
 
 function profileButton(address, name, className, text) {
@@ -682,7 +750,7 @@ function renderComposer(chat) {
     const title = state.overview.operator.title || 'You';
     get('composer-author').textContent = 'Sending as ' + title + ' · Human';
     get('message-label').textContent = target.to ? 'Message ' + nameFor(target.to) : 'Message the group';
-    messageDraft.placeholder = target.group_id ? 'Write a message… Type @ to mention' : 'Write a message…';
+    messageDraft.placeholder = 'Message';
     get('send-message').disabled = sending || !messageDraft.value.trim();
     get('send-message-label').textContent = sending ? 'Sending…' : 'Send';
   }
@@ -1124,34 +1192,55 @@ function renderMessageBody({ text, mentions }) {
   return body;
 }
 
-function messageRow(message, chat, continuation, localSender) {
+const statusIcons = new Map([
+  ['queued', 'clock'], ['retry', 'clock'], ['persisted_remote', 'check'],
+  ['acknowledged', 'checks'], ['expired', 'alert'], ['rejected', 'alert'],
+]);
+
+function messageRow(message, chat, { first, last, own, showName, showAvatar }) {
   const authorName = nameFor(message.from, chat);
   const row = node('article', 'message-row');
   row.dataset.entry = messageKey(message);
-  row.dataset.side = localSender(message.from) ? 'own' : 'peer';
-  row.dataset.continuation = String(continuation);
-  row.append(continuation
-    ? node('span', 'message-avatar-space')
-    : avatar(authorName, { identity: message.from || authorName, size: 'small' }));
+  row.dataset.side = own ? 'own' : 'peer';
+  row.dataset.first = String(first);
+  row.dataset.last = String(last);
+  if (showAvatar) {
+    row.append(last
+      ? avatar(authorName, { identity: message.from || authorName, size: 'small' })
+      : node('span', 'message-avatar-space'));
+  }
   const bubble = node('div', 'bubble');
   const kind = messageKinds.get(message.kind);
-  const human = authorKind(message) === 'human';
-  if (!continuation || kind || human) {
+  const human = !own && authorKind(message) === 'human';
+  if ((first && showName) || kind || (first && human)) {
     const heading = node('p', 'bubble-heading');
-    if (!continuation) heading.append(profileSession(message.from)
-      ? profileButton(message.from, authorName, 'message-author profile-trigger', authorName)
-      : node('span', 'message-author', authorName));
-    if (human) heading.append(node('span', 'message-client', 'Human'));
-    if (kind) heading.append(node('span', 'message-kind', kind));
+    if (first && showName) {
+      const author = profileSession(message.from)
+        ? profileButton(message.from, authorName, 'message-author profile-trigger', authorName)
+        : node('span', 'message-author', authorName);
+      author.dataset.tone = tone(message.from || authorName);
+      heading.append(author);
+    }
+    if (first && human) heading.append(node('span', 'message-chip', 'Human'));
+    if (kind) {
+      const chip = node('span', 'message-chip', kind);
+      chip.dataset.kind = message.kind;
+      heading.append(chip);
+    }
     bubble.append(heading);
   }
-  if (typeof message.body?.text === 'string') bubble.append(renderMessageBody(message.body));
+  const body = typeof message.body?.text === 'string' ? renderMessageBody(message.body) : null;
+  if (body) bubble.append(body);
   if (message.attachments?.length) {
     const list = node('ul', 'attachments');
     list.setAttribute('aria-label', 'Attachments');
     for (const attachment of message.attachments) {
       const item = node('li', 'attachment');
-      item.append(icon('file'), node('span', '', attachment.filename || 'Attachment'), node('span', 'attachment-size', sizeLabel(attachment.size_bytes)));
+      const badge = node('span', 'attachment-icon');
+      badge.append(icon('file'));
+      const copy = node('span', 'attachment-copy');
+      copy.append(node('span', 'attachment-name', attachment.filename || 'Attachment'), node('span', 'attachment-size', sizeLabel(attachment.size_bytes)));
+      item.append(badge, copy);
       list.append(item);
     }
     bubble.append(list);
@@ -1164,11 +1253,24 @@ function messageRow(message, chat, continuation, localSender) {
     time.title = date.toLocaleString();
     metadata.append(time);
   }
-  if (statusLabels.has(message.status)) {
-    const status = node('span', 'message-status', statusLabels.get(message.status));
+  const showStatus = own && statusLabels.has(message.status);
+  if (showStatus) {
+    const status = node('span', 'message-status');
+    status.append(icon(statusIcons.get(message.status)));
+    status.title = statusLabels.get(message.status);
+    status.setAttribute('role', 'img');
+    status.setAttribute('aria-label', statusLabels.get(message.status));
     status.dataset.failed = String(message.status === 'rejected' || message.status === 'expired');
     metadata.append(status);
   }
+  // Reserve room on the last text line so the time sits inside the bubble,
+  // bottom-right, without overlapping the message.
+  const lastBlock = !message.attachments?.length && body?.lastElementChild;
+  const inline = lastBlock?.tagName === 'P';
+  const spacer = node(inline ? 'span' : 'div', 'meta-spacer');
+  spacer.setAttribute('aria-hidden', 'true');
+  if (inline) spacer.dataset.width = showStatus ? 'status' : 'time';
+  (inline ? lastBlock : bubble).append(spacer);
   bubble.append(metadata);
   row.append(bubble);
   return row;
@@ -1176,10 +1278,10 @@ function messageRow(message, chat, continuation, localSender) {
 
 function latestButton() {
   const button = get('jump-latest');
-  button.hidden = !state.thread?.newCount;
-  if (state.thread?.newCount) {
-    button.textContent = state.thread.newCount === 1 ? '1 new message' : state.thread.newCount + ' new messages';
-  }
+  const count = state.thread?.newCount ?? 0;
+  button.hidden = !count;
+  get('jump-badge').textContent = count ? String(count) : '';
+  button.setAttribute('aria-label', count === 1 ? '1 new message' : count + ' new messages');
 }
 
 function renderHistory(thread, { follow = false } = {}) {
@@ -1199,7 +1301,7 @@ function renderHistory(thread, { follow = false } = {}) {
   const focusedEarlier = document.activeElement?.id === 'load-earlier';
   const fragment = document.createDocumentFragment();
   if (thread.next) {
-    const earlier = node('button', 'button button-quiet history-action', thread.loadingEarlier ? 'Loading…' : 'Load earlier messages');
+    const earlier = node('button', 'history-action', thread.loadingEarlier ? 'Loading…' : 'Load earlier messages');
     earlier.id = 'load-earlier';
     earlier.type = 'button';
     earlier.disabled = thread.loadingEarlier;
@@ -1220,12 +1322,21 @@ function renderHistory(thread, { follow = false } = {}) {
     if (everybodyLocal && chat?.kind === 'direct') return sender === members[0];
     return !everybodyLocal && typeof sender === 'string' && sender.startsWith(localNode);
   };
-  for (const message of thread.messages) {
+  const dayOf = message => dateFor(message.created_at)?.toDateString();
+  const isGroup = chat?.kind === 'group';
+  for (const [index, message] of thread.messages.entries()) {
     const date = dateFor(message.created_at);
     const day = date?.toDateString();
     if (day !== previousDay && date) fragment.append(node('div', 'day-divider', dayLabel(date)));
-    const continuation = day === previousDay && message.from === previousAuthor;
-    fragment.append(messageRow(message, chat, continuation, localSender));
+    const next = thread.messages[index + 1];
+    const first = !(day === previousDay && message.from === previousAuthor);
+    const last = !next || next.from !== message.from || dayOf(next) !== day;
+    const own = localSender(message.from);
+    // Like a messenger: names and avatars identify peers in groups; your own
+    // side and a one-to-one chat you take part in need neither.
+    const showName = viewingAsParticipant ? isGroup && !own : true;
+    const showAvatar = isGroup && !own;
+    fragment.append(messageRow(message, chat, { first, last, own, showName, showAvatar }));
     previousDay = day;
     previousAuthor = message.from;
   }
@@ -1354,14 +1465,28 @@ get('logout').addEventListener('click', async () => {
   }
 });
 
-get('chats-tab').addEventListener('click', () => switchView('chats'));
-get('sessions-tab').addEventListener('click', () => switchView('sessions'));
 search.addEventListener('input', renderDirectory);
 get('chat-filters').addEventListener('click', event => {
-  const button = event.target.closest('button[data-filter]');
+  const button = event.target.closest('button');
   if (!button) return;
+  if (button.dataset.view === 'sessions') {
+    switchView('sessions');
+    return;
+  }
   state.filter = button.dataset.filter;
-  renderDirectory();
+  if (state.view === 'chats') renderDirectory();
+  else switchView('chats');
+});
+
+get('menu-toggle').addEventListener('click', event => {
+  event.stopPropagation();
+  setMenu(get('menu').hidden);
+});
+document.addEventListener('click', event => {
+  if (!get('menu').hidden && !get('menu').contains(event.target)) setMenu(false);
+});
+get('header-info').addEventListener('click', () => {
+  if (state.view === 'chats' && selectedChat()) setDetails(!state.detailsOpen);
 });
 
 directory.addEventListener('click', event => {
@@ -1403,7 +1528,8 @@ mentionSuggestions.addEventListener('click', event => {
 });
 messageDraft.addEventListener('keydown', event => {
   if (event.isComposing) return;
-  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+  if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !mentionMenu) {
+    // Enter sends and Shift+Enter starts a new line, as in messenger apps.
     event.preventDefault();
     composer.requestSubmit();
   } else if (mentionMenu && ['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(event.key)) {
@@ -1460,6 +1586,11 @@ get('jump-latest').addEventListener('click', () => {
 
 document.addEventListener('keydown', event => {
   if (!state.overview) return;
+  if (event.key === 'Escape' && !get('menu').hidden) {
+    setMenu(false);
+    get('menu-toggle').focus();
+    return;
+  }
   if (event.key === 'Escape' && !details.hidden && compact.matches) setDetails(false, true);
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
