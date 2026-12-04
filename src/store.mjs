@@ -107,11 +107,19 @@ export class Store {
     }
     if (this.db.prepare('SELECT count(*) AS n FROM sessions').get().n >= this.limits.snapshotSessions) {
       this.maintenance();
-      // Retire only explicitly closed bindings with no retained mail or transfer.
+      // Retire a closed (or retention-length idle) binding with no mail still in
+      // this host's custody and no transfer; its settled history is tombstoned.
       // A resumed native session is enrolled anew by its next SessionStart hook.
-      const retired = this.db.prepare("SELECT id FROM sessions WHERE json_extract(record,'$.presence')='closed' AND NOT EXISTS (SELECT 1 FROM messages WHERE owner=sessions.id) AND NOT EXISTS (SELECT 1 FROM reservations WHERE session=sessions.id) ORDER BY json_extract(record,'$.updated_at'),id LIMIT 1").get();
-      if (retired) this.db.prepare('DELETE FROM sessions WHERE id=?').run(retired.id);
-      else fail('SESSION_LIMIT', 'Session directory is full; close unused sessions and wait for their retained mail to expire', 429);
+      const idleBefore = iso(this.now() - this.timing.retentionSeconds * 1000);
+      const retired = this.db.prepare(`SELECT id FROM sessions WHERE id<>? AND (json_extract(record,'$.presence')='closed' OR json_extract(record,'$.last_seen_at')<?)
+        AND NOT EXISTS (SELECT 1 FROM messages WHERE owner=sessions.id AND status IN ('queued','retry','persisted_remote'))
+        AND NOT EXISTS (SELECT 1 FROM reservations WHERE session=sessions.id)
+        ORDER BY json_extract(record,'$.presence')<>'closed', json_extract(record,'$.updated_at'), id LIMIT 1`).get(CONSOLE_OPERATOR_ID, idleBefore);
+      if (!retired) fail('SESSION_LIMIT', 'Session directory is full; close unused sessions and wait for their pending mail to settle', 429);
+      this.transaction(() => {
+        for (const row of this.db.prepare('SELECT * FROM messages WHERE owner=?').all(retired.id)) this.retire(row);
+        this.db.prepare('DELETE FROM sessions WHERE id=?').run(retired.id);
+      });
     }
     const id = isOperator ? CONSOLE_OPERATOR_ID : randomUUID();
     const timestamp = iso(this.now());
@@ -313,6 +321,9 @@ export class Store {
     const tombstone = this.db.prepare('SELECT * FROM tombstones WHERE key=?').get(key);
     if (tombstone) {
       if (tombstone.digest !== digest) fail('CONFLICT', 'Message ID already belongs to different content', 409);
+      // A sender retrying an upload whose history was evicted gets the final
+      // receipt rather than a rejection for mail that was in fact delivered.
+      if (direction === 'inbox') return parse(tombstone.receipt);
       fail('MESSAGE_EXPIRED', 'Message retention has ended', 410);
     }
     return null;
@@ -361,7 +372,7 @@ export class Store {
       const reserved = this.db.prepare('SELECT * FROM reservations WHERE id=?').get(reservationId);
       if (!reserved || reserved.session !== owner.session_id || reserved.bytes !== total * envelopes.length) fail('INVALID_RESERVATION', 'Invalid attachment reservation');
       return this.transaction(() => {
-        if (this.db.prepare('SELECT count(*) AS n FROM messages').get().n + envelopes.length > this.limits.retainedMessages) fail('QUEUE_FULL', 'Retained message limit reached', 507, true);
+        this.makeRoom(envelopes.length);
         if (direction === 'inbox' && first.group && first.group.version !== 1) this.rememberGroup(owner.session_id, first.group);
         for (const item of stagedAttachments) this.promote(item);
         const insertMessage = this.db.prepare('INSERT INTO messages(key,id,sender,owner,direction,envelope,digest,status,expires,retain,next_attempt) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
@@ -517,7 +528,14 @@ export class Store {
     identifier(peerId, 'peer id'); identifier(messageId, 'message id');
     const rows = this.db.prepare("SELECT * FROM messages WHERE direction='inbox' AND id=?").all(messageId).filter(row => address(row.sender).nodeId === peerId);
     if (rows.length > 1) fail('AMBIGUOUS_MESSAGE', 'Message ID is ambiguous', 409);
-    if (!rows.length) fail('NOT_FOUND', 'Receipt not found', 404);
+    if (!rows.length) {
+      // Evicted or expired history still answers the sender's receipt poll,
+      // so its outbox copy settles instead of polling until TTL.
+      const tombstones = this.db.prepare("SELECT receipt,sender FROM tombstones WHERE key LIKE 'inbox:%' AND id=? AND until_at>?").all(messageId, this.now()).filter(row => address(row.sender).nodeId === peerId);
+      if (tombstones.length === 1) return parse(tombstones[0].receipt);
+      if (tombstones.length > 1) fail('AMBIGUOUS_MESSAGE', 'Message ID is ambiguous', 409);
+      fail('NOT_FOUND', 'Receipt not found', 404);
+    }
     const row = rows[0];
     this.expireStatus(row);
     return this.receipt(row);
@@ -668,6 +686,25 @@ export class Store {
     this.db.prepare('UPDATE messages SET status=?,attempts=?,next_attempt=?,error=?,retain=?,acknowledged=? WHERE key=?').run(status, attempt, next, safeError ? json(safeError) : null, terminal ? this.now() + this.timing.retentionSeconds * 1000 : row.retain, status === 'acknowledged' ? this.now() : null, row.key);
     return this.receipt(this.db.prepare('SELECT * FROM messages WHERE key=?').get(row.key));
   }
+  // Replace a stored message with a tombstone that still answers duplicate
+  // uploads and receipt polls after the message body is gone.
+  retire(row) {
+    this.db.prepare('INSERT OR REPLACE INTO tombstones(key,id,sender,digest,receipt,until_at) VALUES (?,?,?,?,?,?)').run(row.key, row.id, row.sender, row.digest, json(this.receipt(row)), this.now() + 30 * 86400000);
+    this.db.prepare('DELETE FROM messages WHERE key=?').run(row.key);
+  }
+  // The retained-message cap bounds storage, not custody. History this host no
+  // longer owes anyone (finished deliveries, then outbox copies a peer already
+  // holds durably) is evicted oldest-first before new mail is refused. Only
+  // mail still in this host's custody can fill the queue.
+  makeRoom(incoming) {
+    const excess = this.db.prepare('SELECT count(*) AS n FROM messages').get().n + incoming - this.limits.retainedMessages;
+    if (excess <= 0) return;
+    const evictable = this.db.prepare(`SELECT * FROM messages
+      WHERE status IN ('acknowledged','expired','rejected') OR (direction='outbox' AND status='persisted_remote')
+      ORDER BY CASE WHEN status IN ('acknowledged','expired','rejected') THEN 0 ELSE 1 END, rowid LIMIT ?`).all(excess);
+    if (evictable.length < excess) fail('QUEUE_FULL', 'Retained message limit reached', 507, true);
+    for (const row of evictable) this.retire(row);
+  }
   maintenance() {
     const timestamp = this.now();
     const deleted = this.transaction(() => {
@@ -675,10 +712,7 @@ export class Store {
       this.db.prepare("UPDATE messages SET lease=NULL,delivery_token=NULL,announced=0 WHERE status='persisted_remote' AND lease<=?").run(timestamp);
       this.db.prepare('DELETE FROM reservations WHERE created<?').run(timestamp - 3600000);
       const rows = this.db.prepare('SELECT * FROM messages WHERE retain<=?').all(timestamp);
-      for (const row of rows) {
-        this.db.prepare('INSERT OR REPLACE INTO tombstones(key,id,sender,digest,receipt,until_at) VALUES (?,?,?,?,?,?)').run(row.key, row.id, row.sender, row.digest, json(this.receipt(row)), timestamp + 30 * 86400000);
-        this.db.prepare('DELETE FROM messages WHERE key=?').run(row.key);
-      }
+      for (const row of rows) this.retire(row);
       this.db.prepare('DELETE FROM tombstones WHERE until_at<=?').run(timestamp);
       return rows.length;
     });

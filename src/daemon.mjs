@@ -678,7 +678,11 @@ export async function startDaemon({
       const expected = (envelope.attachments ?? []).map(item => item.id).sort();
       const actual = [...(receipt.attachment_ids ?? [])].sort();
       if (expected.join('\0') !== actual.join('\0')) fail('INVALID_RECEIPT', 'Receipt does not cover all attachments', 502, true);
-      store.setDeliveryResult(envelope.id, { status: receipt.status, retryAt: Date.now() + Math.max(1000, config.timing.snapshotSeconds * 1000) });
+      // Receipt polls for mail the peer already holds back off to five minutes:
+      // an idle recipient may not acknowledge for hours.
+      const poll = Math.max(1000, config.timing.snapshotSeconds * 1000);
+      const polls = envelope.status === 'persisted_remote' ? Math.min(envelope.attempts ?? 0, 8) : 0;
+      store.setDeliveryResult(envelope.id, { status: receipt.status, retryAt: Date.now() + Math.min(Math.max(poll, 300000), poll * 2 ** polls) });
     } catch (error) {
       if (closed) return;
       const missingGroupDestination = envelope.group && envelope.status !== 'persisted_remote' && error.code === 'NOT_FOUND';

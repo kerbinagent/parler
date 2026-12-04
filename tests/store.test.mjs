@@ -63,6 +63,7 @@ test('directory capacity reclaims only closed sessions without retained mail or 
   ctx.store.closeSession(closed.session_id);
   assert.throws(() => session(ctx.store, 'next'), { code: 'SESSION_LIMIT' });
   ctx.advance(61001);
+  ctx.store.touchSession(active.session_id, 'PostToolUse');
   const reservation = ctx.store.reserveBytes(closed.session_id, 0);
   assert.throws(() => session(ctx.store, 'next'), { code: 'SESSION_LIMIT' });
   ctx.store.releaseReservation(reservation);
@@ -167,7 +168,9 @@ test('expiry and grace retention preserve historical bytes then reclaim them and
   ctx.advance(2000); ctx.store.maintenance();
   assert.equal(ctx.store.stats().blob_bytes, 0);
   assert.throws(() => ctx.store.attachment(recipient.session_id, e.id, item.descriptor.id), { status: 404 });
-  assert.throws(() => ctx.store.putMessage({ direction: 'inbox', envelope: e }), { code: 'MESSAGE_EXPIRED' });
+  // A retransmission is answered from the tombstone and stores nothing anew.
+  assert.equal(ctx.store.putMessage({ direction: 'inbox', envelope: e }).status, 'expired');
+  assert.equal(ctx.store.stats().messages, 0);
 });
 
 test('notices are throttled, never contain bodies, and Stop continuation is bounded until a new prompt', t => {
@@ -277,4 +280,52 @@ test('receipt inquiry expires pending logical status without deleting active sta
   ctx.advance(60001);
   assert.equal(ctx.store.getReceipt('host-b', e.id).status, 'expired');
   assert.equal(readFileSync(pending.staged.path, 'utf8'), 'active transfer');
+});
+
+test('the retained-message cap evicts settled history before refusing mail in custody', t => {
+  const ctx = setup(t, { limits: { retainedMessages: 3 } }), recipient = session(ctx.store);
+  const lease = () => ctx.store.receive(recipient.session_id).messages;
+  const first = inbox(ctx, recipient), second = inbox(ctx, recipient);
+  for (const message of lease()) ctx.store.ack(recipient.session_id, message.id, message.delivery_token);
+  const pending = inbox(ctx, recipient);
+  // Full of history: new mail evicts the oldest acknowledged copy.
+  const fresh = inbox(ctx, recipient);
+  assert.equal(ctx.store.stats().messages, 3);
+  assert.throws(() => ctx.store.messageStatus(recipient.session_id, first.id), { code: 'NOT_FOUND' });
+  assert.equal(ctx.store.messageStatus(recipient.session_id, second.id).status, 'acknowledged');
+  // The sender's receipt poll and retransmission still settle from the tombstone.
+  assert.equal(ctx.store.getReceipt('host-b', first.id).status, 'acknowledged');
+  assert.equal(ctx.store.putMessage({ direction: 'inbox', envelope: first }).status, 'acknowledged');
+  inbox(ctx, recipient);
+  // Only undelivered mail remains, so the queue is genuinely full.
+  assert.throws(() => inbox(ctx, recipient), { code: 'QUEUE_FULL', retryable: true });
+  const delivered = lease().map(message => message.id);
+  assert.equal(delivered.length, 3);
+  assert.ok(delivered.includes(pending.id) && delivered.includes(fresh.id));
+});
+
+test('outbox copies a peer holds durably are evicted only after finished history', t => {
+  const ctx = setup(t, { limits: { retainedMessages: 2 } }), sender = session(ctx.store);
+  const out = () => { const e = envelope(ctx, sender.address, 'host-b/researcher'); ctx.store.putMessage({ direction: 'outbox', envelope: e }); return e; };
+  const held = out(), queued = out();
+  ctx.store.setDeliveryResult(held.id, { status: 'persisted_remote' });
+  out();
+  assert.throws(() => ctx.store.messageStatus(sender.session_id, held.id), { code: 'NOT_FOUND' });
+  assert.equal(ctx.store.messageStatus(sender.session_id, queued.id).status, 'queued');
+  assert.throws(out, { code: 'QUEUE_FULL' });
+});
+
+test('a full directory retires sessions idle for the retention period once their mail settles', t => {
+  const ctx = setup(t, { limits: { snapshotSessions: 2 }, timing: { retentionSeconds: 3600 } });
+  const idle = session(ctx.store, 'idle'), busy = session(ctx.store, 'busy');
+  const message = inbox(ctx, idle);
+  ctx.advance(3600001);
+  ctx.store.touchSession(busy.session_id, 'PostToolUse');
+  ctx.store.maintenance();
+  assert.equal(ctx.store.messageStatus(idle.session_id, message.id).status, 'expired');
+  const next = session(ctx.store, 'next');
+  assert.throws(() => ctx.store.authenticateSession(idle.token), { code: 'UNAUTHORIZED' });
+  assert.equal(ctx.store.authenticateSession(busy.token).session_id, busy.session_id);
+  assert.equal(ctx.store.stats().messages, 0);
+  assert.notEqual(next.session_id, idle.session_id);
 });
