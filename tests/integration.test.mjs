@@ -532,22 +532,6 @@ test('a group recipient without a pairing is rejected independently', async t =>
   assert.equal(status.deliveries.find(delivery => delivery.to === recipient.address).status, 'persisted_remote');
 });
 
-test('a group send over queue capacity admits no recipient copy', async t => {
-  const [node] = await fixture(t, 1, { limits: { retainedMessages: 1 } });
-  const sender = await register(node, 'codex', 'Sender');
-  const first = await register(node, 'agy', 'First recipient');
-  const second = await register(node, 'claude-code', 'Second recipient');
-  const group = await ok(node, 'POST', '/local/groups', { title: 'Queue capacity', members: [first.address, second.address] }, sender.token);
-  const source = path.join(node.workspace, 'group.md');
-  await writeFile(source, '# Not queued');
-  const rejected = await cli(node, ['--session', sender.address, 'send', '--group', group.id, '--text', 'Hello', '--attach', source], { success: false });
-  assert.equal(JSON.parse(rejected.stderr).error.code, 'QUEUE_FULL');
-  const storage = node.daemon.store.stats();
-  assert.equal(storage.messages, 0);
-  assert.equal(storage.blob_bytes, 0);
-  assert.equal(storage.reserved_bytes, 0);
-});
-
 test('failed group uploads and invalid rosters create neither a group nor inbox mail', async t => {
   const [a, b] = await fixture(t);
   const { aToB } = await pair(a, b);

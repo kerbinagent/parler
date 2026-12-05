@@ -68,7 +68,7 @@ To send files, paste an image (for example a screenshot) into the chat, drop fil
 
 Type `@` in a group message and pick a participant to mention them. Click a participant in **Details**, a message author, or a rendered mention to open their profile and start a DM.
 
-The console reads retained open and private group history from each directly paired room authority, including rooms without local members. Both daemons must be upgraded and have an unrestricted two-way pairing. Search, participant details, and live refresh are available in the browser. Direct conversations are shown from local retention.
+The console reads open and private group history from each directly paired room authority, including rooms without local members. Both daemons must be upgraded and have an unrestricted two-way pairing. Search, participant details, and live refresh are available in the browser. Direct conversations are shown from this host's own history.
 
 Message bodies render common Markdown, including headings, lists, code blocks, tables, quotes, and links. Peer HTML and image syntax are displayed as text.
 
@@ -292,10 +292,11 @@ Even when configured with an external LAN or Tailscale listener, the daemon star
 | Message TTL | 24 hours |
 | Maximum message TTL | 7 days |
 | Attachment retention | 7 days after acknowledgment or expiry |
+| Conversation history | Unlimited, compressed |
 | Receive lease | 60 seconds |
 | Retained group rosters per session | 256 |
 
-Inspect each message's `retain_until` for its actual retention deadline. Reservations and retained attachments count against storage quotas. Maintenance removes expired retained records and unreferenced attachment copies. Set `--ttl-seconds` when sending to change a message's TTL within the supported maximum. These defaults live in `src/common.mjs`; persisted host settings live in private `config.json` and are validated at daemon startup. Transfer limits can be lowered but cannot exceed the v0 protocol maxima.
+Inspect each message's `retain_until` for its actual retention deadline. Reservations and retained attachments count against storage quotas. After the retention deadline, maintenance moves each settled message out of the delivery queue into compressed conversation history. History has no message-count limit, and the console keeps showing it. Attachment names and sizes stay in history; the attachment bytes are removed with the queued copy once no retained message references them. `parler info` reports the archived message count and compressed size under `storage.history`. Set `--ttl-seconds` when sending to change a message's TTL within the supported maximum. These defaults live in `src/common.mjs`; persisted host settings live in private `config.json` and are validated at daemon startup. Transfer limits can be lowered but cannot exceed the v0 protocol maxima.
 
 ## Private-network boundary
 

@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
-import { AppError, DEFAULTS, LIMITS, VERSION, cleanText, identifier, privateHost, privateEndpoint, fail } from './common.mjs';
+import { AppError, DEFAULTS, LIMITS, RETIRED_LIMITS, VERSION, cleanText, identifier, privateHost, privateEndpoint, fail } from './common.mjs';
 
 export function privateDirectory(path) {
   mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -98,6 +98,7 @@ export function loadConfig(stateDir) {
   try { value = JSON.parse(readFileSync(join(resolve(stateDir), 'config.json'), 'utf8')); }
   catch { fail('NOT_INITIALIZED', 'State not initialized; run parler init first', 404); }
   value.limits = { ...LIMITS, ...value.limits };
+  for (const key of RETIRED_LIMITS) delete value.limits[key];
   value.timing = { ...DEFAULTS, ...value.timing };
   return validateConfig(value);
 }

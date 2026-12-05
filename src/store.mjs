@@ -3,6 +3,7 @@ import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { mkdirSync, chmodSync, lstatSync, realpathSync, openSync, closeSync, readSync, fsyncSync, renameSync, unlinkSync, readdirSync, constants } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
 import { LIMITS, DEFAULTS, PROTOCOL, INTEGRATED_CLIENTS, MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, CONSOLE_OPERATOR_ID, fail, identifier, address, groupId, groupRoster, sessionPatch, validateEnvelope, validateAdmissionTime, canonicalJson, cleanText } from './common.mjs';
+import { createHistory } from './history.mjs';
 import { CODEX_HOOK_MAIL_BYTES, CODEX_NOTICE_COUNT, CODEX_WAKE_MAIL_BYTES, INLINE_REF, codexMailJson, codexMailRecord } from './codex-inbox.mjs';
 
 const iso = value => new Date(value).toISOString();
@@ -66,6 +67,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS group_outbox ON messages(owner,json_extract(envelope,'$.group.message_id')) WHERE direction='outbox';
       CREATE TABLE IF NOT EXISTS attachments (message_key TEXT NOT NULL REFERENCES messages(key) ON DELETE CASCADE, id TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL, descriptor TEXT NOT NULL, PRIMARY KEY(message_key,id));
       CREATE TABLE IF NOT EXISTS tombstones (key TEXT PRIMARY KEY, id TEXT NOT NULL, sender TEXT NOT NULL, digest TEXT NOT NULL, receipt TEXT NOT NULL, until_at INTEGER NOT NULL);`);
+    this.history = createHistory(this.db, this.nodeId);
     if (!this.db.prepare('PRAGMA table_info(reservations)').all().some(column => column.name === 'host_bytes')) this.db.exec('ALTER TABLE reservations ADD COLUMN host_bytes INTEGER NOT NULL DEFAULT 0; UPDATE reservations SET host_bytes=bytes');
     const messageColumns = this.db.prepare('PRAGMA table_info(messages)').all().map(column => column.name);
     for (const field of ['wake_notified', 'inline_notified']) {
@@ -108,7 +110,7 @@ export class Store {
     if (this.db.prepare('SELECT count(*) AS n FROM sessions').get().n >= this.limits.snapshotSessions) {
       this.maintenance();
       // Retire a closed (or retention-length idle) binding with no mail still in
-      // this host's custody and no transfer; its settled history is tombstoned.
+      // this host's custody and no transfer; its settled mail moves to history.
       // A resumed native session is enrolled anew by its next SessionStart hook.
       const idleBefore = iso(this.now() - this.timing.retentionSeconds * 1000);
       const retired = this.db.prepare(`SELECT id FROM sessions WHERE id<>? AND (json_extract(record,'$.presence')='closed' OR json_extract(record,'$.last_seen_at')<?)
@@ -372,7 +374,6 @@ export class Store {
       const reserved = this.db.prepare('SELECT * FROM reservations WHERE id=?').get(reservationId);
       if (!reserved || reserved.session !== owner.session_id || reserved.bytes !== total * envelopes.length) fail('INVALID_RESERVATION', 'Invalid attachment reservation');
       return this.transaction(() => {
-        this.makeRoom(envelopes.length);
         if (direction === 'inbox' && first.group && first.group.version !== 1) this.rememberGroup(owner.session_id, first.group);
         for (const item of stagedAttachments) this.promote(item);
         const insertMessage = this.db.prepare('INSERT INTO messages(key,id,sender,owner,direction,envelope,digest,status,expires,retain,next_attempt) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
@@ -698,24 +699,13 @@ export class Store {
     this.db.prepare('UPDATE messages SET status=?,attempts=?,next_attempt=?,error=?,retain=?,acknowledged=? WHERE key=?').run(status, attempt, next, safeError ? json(safeError) : null, terminal ? this.now() + this.timing.retentionSeconds * 1000 : row.retain, status === 'acknowledged' ? this.now() : null, row.key);
     return this.receipt(this.db.prepare('SELECT * FROM messages WHERE key=?').get(row.key));
   }
-  // Replace a stored message with a tombstone that still answers duplicate
-  // uploads and receipt polls after the message body is gone.
+  // Move a settled message out of the delivery queue: its conversation copy is
+  // archived (compressed, without a count limit) and a tombstone still answers
+  // duplicate uploads and receipt polls.
   retire(row) {
+    this.history.archive(row);
     this.db.prepare('INSERT OR REPLACE INTO tombstones(key,id,sender,digest,receipt,until_at) VALUES (?,?,?,?,?,?)').run(row.key, row.id, row.sender, row.digest, json(this.receipt(row)), this.now() + 30 * 86400000);
     this.db.prepare('DELETE FROM messages WHERE key=?').run(row.key);
-  }
-  // The retained-message cap bounds storage, not custody. History this host no
-  // longer owes anyone (finished deliveries, then outbox copies a peer already
-  // holds durably) is evicted oldest-first before new mail is refused. Only
-  // mail still in this host's custody can fill the queue.
-  makeRoom(incoming) {
-    const excess = this.db.prepare('SELECT count(*) AS n FROM messages').get().n + incoming - this.limits.retainedMessages;
-    if (excess <= 0) return;
-    const evictable = this.db.prepare(`SELECT * FROM messages
-      WHERE status IN ('acknowledged','expired','rejected') OR (direction='outbox' AND status='persisted_remote')
-      ORDER BY CASE WHEN status IN ('acknowledged','expired','rejected') THEN 0 ELSE 1 END, rowid LIMIT ?`).all(excess);
-    if (evictable.length < excess) fail('QUEUE_FULL', 'Retained message limit reached', 507, true);
-    for (const row of evictable) this.retire(row);
   }
   maintenance() {
     const timestamp = this.now();
@@ -740,7 +730,7 @@ export class Store {
     return { messages_deleted: deleted, blobs_deleted: blobs, staging_deleted: staging };
   }
   stats() {
-    return { blob_bytes: this.hostBytes(), reserved_bytes: this.db.prepare('SELECT coalesce(sum(host_bytes),0) AS n FROM reservations').get().n, messages: this.db.prepare('SELECT count(*) AS n FROM messages').get().n, sessions: this.db.prepare('SELECT count(*) AS n FROM sessions').get().n, session_usage: this.db.prepare('SELECT id FROM sessions ORDER BY id').all().map(row => ({ session_id: row.id, retained_attachment_bytes: this.sessionBytes(row.id) })), limits: this.limits };
+    return { blob_bytes: this.hostBytes(), reserved_bytes: this.db.prepare('SELECT coalesce(sum(host_bytes),0) AS n FROM reservations').get().n, messages: this.db.prepare('SELECT count(*) AS n FROM messages').get().n, history: this.history.stats(), sessions: this.db.prepare('SELECT count(*) AS n FROM sessions').get().n, session_usage: this.db.prepare('SELECT id FROM sessions ORDER BY id').all().map(row => ({ session_id: row.id, retained_attachment_bytes: this.sessionBytes(row.id) })), limits: this.limits };
   }
   close() { this.db.close(); }
 }

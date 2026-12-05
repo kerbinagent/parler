@@ -44,7 +44,7 @@ function fixture(t, nodeId, options = {}) {
     return envelope;
   }
   const delivered = envelope => store.putMessage({ direction: 'inbox', envelope });
-  return { view, session, room, send, delivered, known, advance: ms => { now += ms; } };
+  return { store, view, session, room, send, delivered, known, advance: ms => { now += ms; } };
 }
 
 function peerRequests(host) {
@@ -127,4 +127,71 @@ test('group history pages merge local pending and authority copies without dupli
   assert.equal(earlier.next_cursor, undefined);
   assert.deepEqual([...earlier.messages, ...latest.messages].map(message => message.id), [...knownIds, 'pending']);
   assert.throws(() => authority.view.peerConversation(room.id, 'dGVzdA'), { code: 'INVALID_INPUT' });
+});
+
+test('archived history keeps every direct and group message after retention, paged with live copies', async t => {
+  const host = fixture(t, 'a');
+  const alice = host.session('Alice'), bob = host.session('Bob');
+  const room = host.room(alice, bob, 'Archive room');
+  const second = i => TIME + i * 1000;
+  for (let i = 0; i < 60; i++) host.send(alice.address, bob.address, `Direct ${i}`, { timestamp: second(i) });
+  for (let i = 0; i < 55; i++) {
+    host.send(i % 2 ? bob.address : alice.address, i % 2 ? alice.address : bob.address, `Group ${i}`,
+      { group: room, logicalId: `g-${String(i).padStart(2, '0')}`, timestamp: second(i) });
+  }
+  host.advance(8 * 86400000);
+  host.store.maintenance();
+  assert.equal(host.store.stats().messages, 0);
+  assert.equal(host.store.stats().history.messages, 115);
+
+  // A live message whose outbox copy was archived early and whose inbox copy is still queued.
+  const now = TIME + 8 * 86400000 + 1000;
+  const shared = host.send(alice.address, bob.address, 'Fresh direct', { timestamp: now });
+  host.delivered(shared);
+  host.store.transaction(() => host.store.retire(host.store.db.prepare("SELECT * FROM messages WHERE direction='outbox' AND id=?").get(shared.id)));
+  host.send(bob.address, alice.address, 'Fresh group', { group: room, logicalId: 'g-fresh', timestamp: now });
+
+  const overview = await host.view.overview();
+  const directId = directConversationId(alice.address, bob.address);
+  const direct = overview.conversations.find(chat => chat.id === directId);
+  assert.equal(direct.message_count, 61);
+  assert.equal(direct.last_message.text, 'Fresh direct');
+  assert.equal(direct.title, [alice, bob].sort((a, b) => (a.address < b.address ? -1 : 1)).map(entry => entry.title).join(' · '));
+  const group = overview.conversations.find(chat => chat.id === groupConversationId(room.id));
+  assert.equal(group.message_count, 56);
+  assert.equal(group.last_message.text, 'Fresh group');
+  assert.equal(host.view.peerOverview().groups.find(entry => entry.id === room.id).message_count, 56);
+
+  async function all(id) {
+    const pages = [];
+    let cursor;
+    do {
+      const page = await host.view.conversation(id, cursor);
+      pages.unshift(page.messages);
+      cursor = page.next_cursor;
+    } while (cursor);
+    return pages.flat();
+  }
+  const directMessages = await all(directId);
+  assert.deepEqual(directMessages.map(message => message.body.text), [...Array.from({ length: 60 }, (_, i) => `Direct ${i}`), 'Fresh direct']);
+  assert.equal(directMessages[0].status, 'expired');
+  const groupMessages = await all(groupConversationId(room.id));
+  assert.deepEqual(groupMessages.map(message => message.id), [...Array.from({ length: 55 }, (_, i) => `g-${String(i).padStart(2, '0')}`), 'g-fresh']);
+  const page = host.view.peerConversation(room.id);
+  assert.equal(page.messages.length, 50);
+  assert.ok(page.next_cursor);
+  await assert.rejects(host.view.conversation(directId, '12'), { code: 'INVALID_INPUT' });
+
+  // Archived pages stay exact when many messages share one timestamp.
+  const carol = host.session('Carol'), dave = host.session('Dave');
+  const tied = [];
+  for (let i = 0; i < 120; i++) {
+    const [from, to] = i % 3 ? [carol, dave] : [dave, carol];
+    tied.push(host.send(from.address, to.address, `Tied ${i}`, { timestamp: now }));
+  }
+  host.advance(8 * 86400000);
+  host.store.maintenance();
+  const tiedMessages = await all(directConversationId(carol.address, dave.address));
+  const order = (a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.id < b.id ? -1 : 1);
+  assert.deepEqual(tiedMessages.map(message => message.id), tied.sort(order).map(message => message.id));
 });

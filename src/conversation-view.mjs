@@ -1,6 +1,9 @@
 import {
-  address, CONSOLE_OPERATOR_ID, fail, filename, groupRoster, identifier, LIMITS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, messageMentions, sha256,
+  address, CONSOLE_OPERATOR_ID, fail, filename, groupRoster, identifier, LIMITS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, messageMentions,
 } from './common.mjs';
+import { ARCHIVED_SQL, directConversationId, groupConversationId } from './history.mjs';
+
+export { directConversationId, groupConversationId };
 
 const PAGE_SIZE = 50;
 const DIRECTORY_REFRESH_MS = 3000;
@@ -12,12 +15,6 @@ const HISTORY_BYTES = PAGE_SIZE * (LIMITS.envelopeBytes + 1024) + 1024;
 const ROOM_ID = /^[a-f0-9]{64}$/;
 const MESSAGE_KINDS = new Set(['message', 'request', 'progress', 'result', 'error']);
 const MESSAGE_STATES = new Set(['queued', 'retry', 'persisted_remote', 'acknowledged', 'rejected', 'expired']);
-
-export function directConversationId(from, to) {
-  return 'direct-' + sha256(JSON.stringify([from, to].sort()));
-}
-
-export function groupConversationId(id) { return 'group-' + id; }
 
 function humanAuthor(from) {
   return from.split('/').at(-1) === CONSOLE_OPERATOR_ID ? { author_kind: 'human' } : {};
@@ -46,7 +43,7 @@ function compareKeys(a, b) {
   return a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) || (a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0);
 }
 
-function groupCursor(raw) {
+function pageCursor(raw) {
   if (raw === undefined) return;
   if (typeof raw !== 'string' || !/^g1-[A-Za-z0-9_-]{1,600}$/.test(raw)) fail('INVALID_INPUT', 'Invalid conversation cursor');
   try {
@@ -60,7 +57,7 @@ function groupCursor(raw) {
   }
 }
 
-function formatGroupPage(entries, hasOlder) {
+function formatPage(entries, hasOlder) {
   const page = entries.slice(0, PAGE_SIZE);
   const oldest = page.at(-1);
   return {
@@ -102,6 +99,8 @@ function validateHistoryMessage(value) {
 // Attachment-only messages preview as their first file, like a messenger.
 const PREVIEW_SQL = `substr(coalesce(nullif(trim(json_extract(envelope,'$.body.text')),''),
     CASE WHEN json_array_length(envelope,'$.attachments')>0 THEN '\u{1F4CE} ' || json_extract(envelope,'$.attachments[0].filename') END, ''),1,200)`;
+// Live rows whose conversation copy is already archived are read from history.
+const LIVE_SQL = `NOT ${ARCHIVED_SQL}`;
 
 export function createConversationView({
   store, groups, label, peerLabel = () => undefined, consolePeers = () => [], requestPeer,
@@ -111,23 +110,24 @@ export function createConversationView({
     json_extract(envelope,'$.group.id') AS group_id, json_extract(envelope,'$.group.title') AS group_title,
     json_extract(envelope,'$.group.message_id') AS logical_id, json_extract(envelope,'$.created_at') AS created_at,
     ${PREVIEW_SQL} AS preview
-    FROM messages WHERE retain>? ORDER BY rowid DESC`);
+    FROM messages WHERE ${LIVE_SQL} ORDER BY rowid DESC`);
   const groupPreviews = store.db.prepare(`SELECT sender, json_extract(envelope,'$.group.id') AS group_id,
     json_extract(envelope,'$.group.message_id') AS logical_id, json_extract(envelope,'$.created_at') AS created_at,
     ${PREVIEW_SQL} AS preview
-    FROM messages WHERE retain>? AND json_type(envelope,'$.group')='object' ORDER BY rowid DESC`);
+    FROM messages WHERE json_type(envelope,'$.group')='object' AND ${LIVE_SQL} ORDER BY rowid DESC`);
   const directPairs = store.db.prepare(`SELECT DISTINCT sender, json_extract(envelope,'$.to') AS recipient
-    FROM messages WHERE retain>? AND json_type(envelope,'$.group') IS NULL`);
+    FROM messages WHERE json_type(envelope,'$.group') IS NULL`);
   const directHistory = store.db.prepare(`WITH copies AS (
-    SELECT rowid AS cursor,envelope,status,row_number() OVER (PARTITION BY sender,id ORDER BY rowid) AS copy
-    FROM messages WHERE retain>? AND json_type(envelope,'$.group') IS NULL AND (
+    SELECT rowid AS row_id,sender,id AS logical_id,json_extract(envelope,'$.created_at') AS created_at,
+      row_number() OVER (PARTITION BY sender,id ORDER BY rowid) AS copy
+    FROM messages WHERE json_type(envelope,'$.group') IS NULL AND ${LIVE_SQL} AND (
       (sender=? AND json_extract(envelope,'$.to')=?) OR (sender=? AND json_extract(envelope,'$.to')=?))
-    ) SELECT cursor,envelope,status FROM copies WHERE copy=1 AND cursor<? ORDER BY cursor DESC LIMIT ?`);
+    ) SELECT row_id,sender,logical_id,created_at FROM copies WHERE copy=1`);
   const groupHistory = store.db.prepare(`WITH copies AS (
     SELECT rowid AS row_id,sender,json_extract(envelope,'$.group.message_id') AS logical_id,
       json_extract(envelope,'$.created_at') AS created_at,
       row_number() OVER (PARTITION BY sender,json_extract(envelope,'$.group.message_id') ORDER BY rowid) AS copy
-    FROM messages WHERE retain>? AND json_extract(envelope,'$.group.id')=?
+    FROM messages WHERE json_extract(envelope,'$.group.id')=? AND ${LIVE_SQL}
     ) SELECT row_id,sender,logical_id,created_at FROM copies WHERE copy=1`);
   const byRowId = store.db.prepare('SELECT envelope,status FROM messages WHERE rowid=?');
   const directories = new Map();
@@ -159,8 +159,16 @@ export function createConversationView({
       const room = groupRoster(input);
       return [room.id, { ...room, last_message: null, message_count: 0 }];
     }));
+    for (const row of store.history.rooms()) {
+      const room = row.group_id && rooms.get(row.group_id);
+      if (!room) continue;
+      room.message_count += row.message_count;
+      if (!room.last_message || row.last_at > Date.parse(room.last_message.created_at)) {
+        room.last_message = messagePreview(row.last_preview, row.last_from, new Date(row.last_at).toISOString());
+      }
+    }
     const seen = new Set();
-    for (const row of groupPreviews.iterate(store.now())) {
+    for (const row of groupPreviews.iterate()) {
       const room = rooms.get(row.group_id);
       if (!room) continue;
       const key = JSON.stringify([row.group_id, row.sender, row.logical_id]);
@@ -242,7 +250,6 @@ export function createConversationView({
 
   async function overview(operator) {
     await refreshDirectories();
-    const now = store.now();
     const sessions = store.directorySessions().map(session => ({
       address: session.address, title: session.title, client_kind: session.client_kind,
       presence: session.presence, activity: session.activity, task_summary: session.task_summary,
@@ -269,7 +276,7 @@ export function createConversationView({
       });
     }
     const seen = new Set();
-    for (const row of previews.iterate(now)) {
+    for (const row of previews.iterate()) {
       const members = [...new Set([row.sender, row.recipient])].sort();
       const id = row.group_id ? groupConversationId(row.group_id) : directConversationId(row.sender, row.recipient);
       let chat = chats.get(id);
@@ -290,6 +297,23 @@ export function createConversationView({
       chat.message_count++;
       updatePreview(chat, messagePreview(row.preview ?? '', row.sender, row.created_at));
     }
+    for (const row of store.history.rooms()) {
+      const members = JSON.parse(row.members);
+      let chat = chats.get(row.conversation);
+      if (!chat) {
+        chat = {
+          id: row.conversation, kind: row.group_id ? 'group' : 'direct',
+          ...(row.group_id && { group_id: row.group_id, operator_joined: false, can_join: false }),
+          title: row.group_id ? row.title ?? '' : members.map(member => names.get(member) ?? member).join(' · '),
+          members, last_message: null, updated_at: null, message_count: 0,
+        };
+        chats.set(row.conversation, chat);
+      } else if (row.group_id && !storedRooms.has(row.group_id)) {
+        chat.members = [...new Set([...chat.members, ...members])].sort();
+      }
+      chat.message_count += row.message_count;
+      updatePreview(chat, messagePreview(row.last_preview, row.last_from, new Date(row.last_at).toISOString()));
+    }
     for (const { room, last_message, message_count } of authorities.values()) {
       const chat = chats.get(groupConversationId(room.id));
       chat.message_count = Math.max(chat.message_count, message_count);
@@ -303,28 +327,37 @@ export function createConversationView({
     };
   }
 
-  function rowMessage(row) {
-    const envelope = JSON.parse(row.envelope);
+  function rowMessage(row, envelope = JSON.parse(row.envelope)) {
     return messageView({ ...envelope, id: envelope.group?.message_id ?? envelope.id, status: row.status });
   }
 
-  function localGroupPage(id, before) {
+  // One page of stored history: live copies (bounded by the retention window)
+  // merged with the archive, newest first, keyed by (time, sender, logical ID).
+  function storedPage(conversation, liveRows, before) {
     const metadata = [];
-    for (const row of groupHistory.iterate(store.now(), id)) {
+    for (const row of liveRows) {
       const key = keyFor(row.created_at, row.sender, row.logical_id);
-      if (!before || compareKeys(key, before) < 0) metadata.push({ rowId: row.row_id, key });
+      if (!before || compareKeys(key, before) < 0) metadata.push({ load: () => rowMessage(byRowId.get(row.row_id)), key });
+    }
+    for (const row of store.history.page(conversation, before, PAGE_SIZE + 1)) {
+      if (before && compareKeys(row.key, before) >= 0) continue;
+      metadata.push({ load: () => { const stored = store.history.load(row.seq); return rowMessage(stored, stored.envelope); }, key: row.key });
     }
     metadata.sort((a, b) => compareKeys(b.key, a.key));
     return {
-      entries: metadata.slice(0, PAGE_SIZE + 1).map(entry => ({ key: entry.key, message: rowMessage(byRowId.get(entry.rowId)) })),
+      entries: metadata.slice(0, PAGE_SIZE + 1).map(entry => ({ key: entry.key, message: entry.load() })),
       hasOlder: metadata.length > PAGE_SIZE,
     };
   }
 
+  function localGroupPage(id, before) {
+    return storedPage(groupConversationId(id), groupHistory.iterate(id), before);
+  }
+
   function peerConversation(id, before) {
     if (!ROOM_ID.test(id) || !hostedRooms().some(room => room.id === id)) fail('NOT_FOUND', 'Conversation not found', 404);
-    const page = localGroupPage(id, groupCursor(before));
-    return { node_id: store.nodeId, group_id: id, ...formatGroupPage(page.entries, page.hasOlder) };
+    const page = localGroupPage(id, pageCursor(before));
+    return { node_id: store.nodeId, group_id: id, ...formatPage(page.entries, page.hasOlder) };
   }
 
   async function remoteGroupPage(peer, id, before, boundary) {
@@ -340,7 +373,7 @@ export function createConversationView({
       const entries = value.messages.map(validateHistoryMessage).sort((a, b) => compareKeys(b.key, a.key));
       if (boundary && entries.some(entry => compareKeys(entry.key, boundary) >= 0)) return;
       const oldest = entries.at(-1);
-      const next = groupCursor(value.next_cursor);
+      const next = pageCursor(value.next_cursor);
       if (next && (entries.length !== PAGE_SIZE || !oldest || compareKeys(oldest.key, next) !== 0)) return;
       return { entries, hasOlder: Boolean(next) };
     } catch {
@@ -349,26 +382,24 @@ export function createConversationView({
   }
 
   function directConversation(id, before) {
-    if (before !== undefined && (typeof before !== 'string' || !/^[1-9]\d{0,14}$/.test(before))) {
-      fail('INVALID_INPUT', 'Invalid conversation cursor');
+    const boundary = pageCursor(before);
+    let pair = directPairs.all().find(row => directConversationId(row.sender, row.recipient) === id);
+    if (!pair) {
+      const archived = store.history.room(id);
+      if (!archived || archived.group_id) fail('NOT_FOUND', 'Conversation not found', 404);
+      const [first, second = first] = JSON.parse(archived.members);
+      pair = { sender: first, recipient: second };
     }
-    const now = store.now();
-    const pair = directPairs.all(now).find(row => directConversationId(row.sender, row.recipient) === id);
-    if (!pair) fail('NOT_FOUND', 'Conversation not found', 404);
-    const cursor = before === undefined ? Number.MAX_SAFE_INTEGER : Number(before);
-    const rows = directHistory.all(now, pair.sender, pair.recipient, pair.recipient, pair.sender, cursor, PAGE_SIZE + 1);
-    const page = rows.slice(0, PAGE_SIZE);
-    return {
-      messages: page.map(rowMessage).reverse(),
-      ...(rows.length > PAGE_SIZE && { next_cursor: String(page.at(-1).cursor) }),
-    };
+    const live = directHistory.iterate(pair.sender, pair.recipient, pair.recipient, pair.sender);
+    const page = storedPage(id, live, boundary);
+    return formatPage(page.entries, page.hasOlder);
   }
 
   async function conversation(id, before) {
     if (/^direct-[a-f0-9]{64}$/.test(id)) return directConversation(id, before);
     if (!/^group-[a-f0-9]{64}$/.test(id)) fail('NOT_FOUND', 'Conversation not found', 404);
     const roomId = id.slice('group-'.length);
-    const boundary = groupCursor(before);
+    const boundary = pageCursor(before);
     const stored = roomsById().get(roomId);
     let room = stored ?? remoteRooms().get(roomId)?.room;
     if (!room) {
@@ -384,7 +415,7 @@ export function createConversationView({
       combined.set(JSON.stringify([entry.message.from, entry.message.id]), entry);
     }
     const entries = [...combined.values()].sort((a, b) => compareKeys(b.key, a.key));
-    return formatGroupPage(entries, entries.length > PAGE_SIZE || local.hasOlder || remote?.hasOlder);
+    return formatPage(entries, entries.length > PAGE_SIZE || local.hasOlder || remote?.hasOlder);
   }
 
   return { overview, conversation, peerOverview, peerConversation };

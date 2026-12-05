@@ -282,37 +282,35 @@ test('receipt inquiry expires pending logical status without deleting active sta
   assert.equal(readFileSync(pending.staged.path, 'utf8'), 'active transfer');
 });
 
-test('the retained-message cap evicts settled history before refusing mail in custody', t => {
-  const ctx = setup(t, { limits: { retainedMessages: 3 } }), recipient = session(ctx.store);
-  const lease = () => ctx.store.receive(recipient.session_id).messages;
-  const first = inbox(ctx, recipient), second = inbox(ctx, recipient);
-  for (const message of lease()) ctx.store.ack(recipient.session_id, message.id, message.delivery_token);
+test('settled mail leaves the queue for compressed history with no message count cap', t => {
+  const ctx = setup(t, { timing: { retentionSeconds: 60 } }), recipient = session(ctx.store);
+  const text = 'Findings: the cache is warm. '.repeat(200);
+  const sent = [];
+  for (let i = 0; i < 25; i++) sent.push(inbox(ctx, recipient, { body: { text: `${i} ${text}` } }));
   const pending = inbox(ctx, recipient);
-  // Full of history: new mail evicts the oldest acknowledged copy.
-  const fresh = inbox(ctx, recipient);
-  assert.equal(ctx.store.stats().messages, 3);
-  assert.throws(() => ctx.store.messageStatus(recipient.session_id, first.id), { code: 'NOT_FOUND' });
-  assert.equal(ctx.store.messageStatus(recipient.session_id, second.id).status, 'acknowledged');
-  // The sender's receipt poll and retransmission still settle from the tombstone.
-  assert.equal(ctx.store.getReceipt('host-b', first.id).status, 'acknowledged');
-  assert.equal(ctx.store.putMessage({ direction: 'inbox', envelope: first }).status, 'acknowledged');
-  inbox(ctx, recipient);
-  // Only undelivered mail remains, so the queue is genuinely full.
-  assert.throws(() => inbox(ctx, recipient), { code: 'QUEUE_FULL', retryable: true });
-  const delivered = lease().map(message => message.id);
-  assert.equal(delivered.length, 3);
-  assert.ok(delivered.includes(pending.id) && delivered.includes(fresh.id));
-});
-
-test('outbox copies a peer holds durably are evicted only after finished history', t => {
-  const ctx = setup(t, { limits: { retainedMessages: 2 } }), sender = session(ctx.store);
-  const out = () => { const e = envelope(ctx, sender.address, 'host-b/researcher'); ctx.store.putMessage({ direction: 'outbox', envelope: e }); return e; };
-  const held = out(), queued = out();
-  ctx.store.setDeliveryResult(held.id, { status: 'persisted_remote' });
-  out();
-  assert.throws(() => ctx.store.messageStatus(sender.session_id, held.id), { code: 'NOT_FOUND' });
-  assert.equal(ctx.store.messageStatus(sender.session_id, queued.id).status, 'queued');
-  assert.throws(out, { code: 'QUEUE_FULL' });
+  while (true) {
+    const messages = ctx.store.receive(recipient.session_id, { limit: 20 }).messages.filter(message => message.id !== pending.id);
+    if (!messages.length) break;
+    for (const message of messages) ctx.store.ack(recipient.session_id, message.id, message.delivery_token);
+  }
+  ctx.advance(61000);
+  ctx.store.maintenance();
+  const stats = ctx.store.stats();
+  assert.equal('retainedMessages' in stats.limits, false);
+  // The unacknowledged message expired in place; everything settled is archived.
+  assert.equal(stats.history.messages, 25);
+  assert.ok(stats.history.compressed_bytes < Buffer.byteLength(text) * 25 / 10, 'Archived envelopes are compressed');
+  assert.throws(() => ctx.store.messageStatus(recipient.session_id, sent[0].id), { code: 'NOT_FOUND' });
+  // Receipt polls and retransmissions still settle from the tombstone.
+  assert.equal(ctx.store.getReceipt('host-b', sent[0].id).status, 'acknowledged');
+  assert.equal(ctx.store.putMessage({ direction: 'inbox', envelope: sent[0] }).status, 'acknowledged');
+  assert.equal(ctx.store.stats().history.messages, 25);
+  // Retiring the remaining copy archives it once; restarts keep history.
+  ctx.advance(61000);
+  ctx.store.maintenance();
+  ctx.restart();
+  assert.equal(ctx.store.stats().messages, 0);
+  assert.equal(ctx.store.stats().history.messages, 26);
 });
 
 test('a full directory retires sessions idle for the retention period once their mail settles', t => {

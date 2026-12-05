@@ -20,8 +20,9 @@ export const LIMITS = Object.freeze({
   snapshotBytes: MiB,
   snapshotSessions: 256,
   sessionRecordBytes: 4096,
-  retainedMessages: 10000,
 });
+// Limits older releases wrote into config.json that no longer apply.
+export const RETIRED_LIMITS = Object.freeze(['retainedMessages']);
 export const DEFAULTS = Object.freeze({
   ttlSeconds: 86400,
   maxTtlSeconds: 7 * 86400,

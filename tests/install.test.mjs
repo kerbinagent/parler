@@ -77,3 +77,17 @@ test('Antigravity installation is opt-in and preserves named hook groups', t => 
   }
   assert.deepEqual(installLocal({ ...options, agy: true }).changed_files, []);
 });
+
+test('configuration written by older releases drops retired limits', t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'parler-retired-limit-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  initState({ stateDir, listen: '127.0.0.1' });
+  const path = join(stateDir, 'config.json');
+  const stored = JSON.parse(readFileSync(path, 'utf8'));
+  stored.limits.retainedMessages = 10000;
+  writeFileSync(path, JSON.stringify(stored));
+  const config = loadConfig(stateDir);
+  assert.equal('retainedMessages' in config.limits, false);
+  saveConfig(stateDir, config);
+  assert.equal('retainedMessages' in JSON.parse(readFileSync(path, 'utf8')).limits, false);
+});
