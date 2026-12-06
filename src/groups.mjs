@@ -3,14 +3,17 @@ import {
   CONSOLE_OPERATOR_ID, MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, address, canonicalJson, cleanText, fail, groupRoster, identifier, managedGroupId,
 } from './common.mjs';
 
-const REMOTE_ACTIONS = new Set(['invite', 'join', 'leave', 'rename', 'nick']);
+const REMOTE_ACTIONS = new Set(['invite', 'join', 'leave', 'remove', 'rename', 'nick']);
 const MAX_DIRECTORY_RESULTS = 100;
 const normalize = value => value.trim().toLowerCase();
 const permits = (allow, sessionId) => !allow || allow.includes('*') || allow.includes(sessionId);
 const isConsoleOperator = session => session.client_kind === 'human' && session.session_id === CONSOLE_OPERATOR_ID;
 
 export class Groups {
-  constructor({ store, nodeId, requestPeer, peerFor, onChange = () => {} }) {
+  // consolePeer(peer) is true for pairings whose console operator may manage
+  // this host's rooms (an unrestricted two-way pairing of the user's own hosts).
+  constructor({ store, nodeId, requestPeer, peerFor, consolePeer = () => false, onChange = () => {} }) {
+    this.consolePeer = consolePeer;
     this.store = store;
     this.db = store.db;
     this.nodeId = identifier(nodeId, 'node id');
@@ -175,6 +178,16 @@ export class Groups {
     return peer;
   }
 
+  // The console operator can remove members from rooms its own daemon hosts,
+  // or from rooms hosted by a paired host that trusts this console.
+  canRemove(room, session) {
+    if (room.version !== 1 || !isConsoleOperator(session)) return false;
+    const { nodeId } = address(room.owner);
+    if (nodeId === this.nodeId) return true;
+    const peer = this.peerFor(nodeId);
+    return Boolean(peer && this.consolePeer(peer));
+  }
+
   canJoin(room, session) {
     if (room.version !== 1 || room.members.includes(session.address) || room.members.length >= MAX_GROUP_MEMBERS) return false;
     const { nodeId, sessionId } = address(room.owner);
@@ -203,9 +216,11 @@ export class Groups {
     return latest;
   }
 
-  #applyChange(room, actor, action, input, { allowPrivateJoin = false } = {}) {
+  #applyChange(room, actor, action, input, { allowPrivateJoin = false, manager = false } = {}) {
     const joined = room.members.includes(actor);
-    if (!joined && (action !== 'join' || (!room.open && !allowPrivateJoin))) fail('FORBIDDEN', 'Join the group before changing it', 403);
+    if (action === 'remove') {
+      if (room.owner !== actor && !manager) fail('FORBIDDEN', 'Only the group owner or the host operator can remove members', 403);
+    } else if (!joined && (action !== 'join' || (!room.open && !allowPrivateJoin))) fail('FORBIDDEN', 'Join the group before changing it', 403);
     const next = { ...room };
     switch (action) {
       case 'join':
@@ -221,6 +236,16 @@ export class Groups {
         next.aliases = { ...room.aliases };
         delete next.aliases[actor];
         break;
+      case 'remove': {
+        const member = input.member;
+        address(member);
+        if (member === room.owner) fail('FORBIDDEN', 'The group owner cannot be removed', 403);
+        if (!room.members.includes(member)) fail('NOT_FOUND', 'That session is not a member of this group', 404);
+        next.members = room.members.filter(entry => entry !== member);
+        next.aliases = { ...room.aliases };
+        delete next.aliases[member];
+        break;
+      }
       case 'rename':
         next.title = cleanText(input.title, 'group title', 80);
         break;
@@ -258,10 +283,15 @@ export class Groups {
     if (action === 'invite') payload.members = this.#memberAddresses(input.members, { names: true });
     if (action === 'rename') payload.title = cleanText(input.title, 'group title', 80);
     if (action === 'nick') payload.alias = cleanText(input.alias, 'group nickname', 80, { allowEmpty: true });
+    if (action === 'remove') {
+      if (!this.canRemove(room, session) && room.owner !== session.address) fail('FORBIDDEN', 'Only the group owner or the host operator can remove members', 403);
+      payload.member = this.#memberAddresses([input.member], { names: true })[0];
+    }
     const { nodeId } = address(room.owner);
     let updated;
     if (nodeId === this.nodeId) {
-      updated = this.#applyChange(this.#hosted(room.id), session.address, action, payload, { allowPrivateJoin: isConsoleOperator(session) });
+      updated = this.#applyChange(this.#hosted(room.id), session.address, action, payload,
+        { allowPrivateJoin: isConsoleOperator(session), manager: isConsoleOperator(session) });
     } else {
       const peer = this.#requirePeer(room, session);
       const response = await this.requestPeer(peer, {
@@ -271,6 +301,25 @@ export class Groups {
     }
     if (!updated.members.includes(session.address)) this.db.prepare('DELETE FROM managed_group_aliases WHERE session=? AND room=?').run(session.session_id, room.id);
     return this.#present(updated, session, updated.members.includes(session.address) ? room.local_alias : undefined);
+  }
+
+  // Console removal. A paired authority's private room may be known here only
+  // from its console directory, so the caller passes the roster it displayed;
+  // the authority applies the change against its own current record.
+  async removeMember(session, input, member) {
+    this.#local(session, { active: true });
+    const room = groupRoster(input);
+    if (!this.canRemove(room, session)) fail('FORBIDDEN', 'This console cannot manage members of that group', 403);
+    const payload = { actor: session.address, member: this.#memberAddresses([member])[0] };
+    const { nodeId } = address(room.owner);
+    if (nodeId === this.nodeId) return this.#applyChange(this.#hosted(room.id), session.address, 'remove', payload, { manager: true });
+    const peer = this.#requirePeer(room, session);
+    const response = await this.requestPeer(peer, {
+      nodeId: this.nodeId, method: 'POST', path: `/v0/groups/${room.id}/remove`, body: payload, timeoutMs: 3000,
+    });
+    const updated = this.#peerRoom(peer, response, room);
+    if (this.#record(room.id, nodeId)) this.#rememberRemote(updated, nodeId, { readAtRevision: response.directory_revision });
+    return updated;
   }
 
   #peerActor(peer, id, actor) {
@@ -294,7 +343,9 @@ export class Groups {
 
   changePeer(peer, id, action, input) {
     if (!REMOTE_ACTIONS.has(action)) fail('INVALID_INPUT', 'Unknown group action');
-    return this.#peerResult(this.#applyChange(this.#peerActor(peer, id, input.actor), input.actor, action, input));
+    const room = this.#peerActor(peer, id, input.actor);
+    const manager = action === 'remove' && address(input.actor).sessionId === CONSOLE_OPERATOR_ID && this.consolePeer(peer);
+    return this.#peerResult(this.#applyChange(room, input.actor, action, input, { manager }));
   }
 
   advertisements(peer) {

@@ -66,6 +66,8 @@ Pick a session and click **Send message** to start a DM, or open a group and cli
 
 To send files, paste an image (for example a screenshot) into the chat, drop files onto the conversation, or click the paperclip. Each message carries up to 8 files of at most 10 MiB each and 32 MiB in total. The browser hashes every file, and the message is queued only after the daemon verifies and stores all bytes. Recipients receive the files as ordinary Parler attachments. Images retained on this host appear inline and open full size. Other retained files download when clicked. Files kept only on a paired host appear as names without a download. The console operator can join rooms hosted by the local daemon and open rooms on paired hosts. The owner of a private remote room can invite the operator to post.
 
+To remove a member, open the group's info panel and click the remove icon beside the member. Removing members works for rooms hosted by this daemon, and for rooms on a paired host with an unrestricted two-way pairing. You don't need to be a member of the room. Closed sessions are dimmed, and their remove icon is always visible. The console asks you to confirm. If Parler hasn't seen the session close, the confirmation warns that it may still be running and shows when it was last seen. A removed session stops receiving the group's messages. Its earlier messages stay in the history. The room's creator can't be removed.
+
 Type `@` in a group message and pick a participant to mention them. Click a participant in **Details**, a message author, or a rendered mention to open their profile and start a DM.
 
 The console reads open and private group history from each directly paired room authority, including rooms without local members. Both daemons must be upgraded and have an unrestricted two-way pairing. Search, participant details, and live refresh are available in the browser. Direct conversations are shown from this host's own history.
@@ -201,7 +203,7 @@ parler group nick --group 'Review' --alias 'Researcher'
 parler send --group 'Review' --text 'I reviewed the draft.'
 ```
 
-Use `group show --group NAME` to inspect the roster and `group leave --group NAME` to leave a room you joined. Groups hold up to 16 sessions. The creator's daemon maintains membership and shared names, and it must be reachable to authorize cross-host group sends. Pair all participating hosts in both directions so each member can deliver directly to the others.
+Use `group show --group NAME` to inspect the roster and `group leave --group NAME` to leave a room you joined. The room's creator can remove a member with `group remove --group NAME --member SESSION`; the creator always stays a member. Groups hold up to 16 sessions. The creator's daemon maintains membership and shared names, and it must be reachable to authorize cross-host group sends. Pair all participating hosts in both directions so each member can deliver directly to the others.
 
 The sender queues a delivery per recipient in one operation. Use its returned message ID with `status --message ID` to see each copy's status. Members receive, export, and acknowledge their individual copies with the usual commands. To reply to everyone, use `send --group NAME --reply-to ID` with the received delivery ID or the shared `group.message_id`.
 

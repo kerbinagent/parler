@@ -827,6 +827,44 @@ test('the console reads retained open and private group history from a fully pai
   assert.deepEqual(mail.body, { text, mentions });
 });
 
+test('the console removes stuck members from local rooms and from rooms on a fully paired host', { timeout: 20_000 }, async t => {
+  const [a, b] = await fixture(t);
+  const { bToA } = await pair(a, b);
+  const owner = await register(a, 'agy', 'Room owner');
+  const stuck = await register(a, 'claude-code', 'Closed reviewer');
+  const remoteMember = await register(b, 'codex', 'Remote member');
+  const room = await ok(a, 'POST', '/local/groups', { title: 'Private review', members: [stuck.address, remoteMember.address] }, owner.token);
+  const remove = (node, member, headers, groupId = room.id) => consolePost(node, '/api/groups/remove', { group_id: groupId, member }, headers);
+
+  // Paired console (not a member of the private room) manages it through the authority.
+  const { headers } = await signInConsole(b);
+  const chat = await waitFor(async () => (await fetch(b.daemon.uiUrl + '/api/overview', { headers }).then(response => response.json()))
+    .conversations.find(item => item.group_id === room.id), 'remote room in the console');
+  assert.equal(chat.can_remove, true);
+  assert.equal(chat.owner, owner.address);
+  assert.equal((await remove(b, owner.address, headers)).status, 403);
+  assert.equal((await remove(b, `${a.info.node_id}/not-a-member`, headers)).status, 404);
+  assert.equal((await consolePost(b, '/api/groups/remove', { group_id: room.id }, headers)).status, 400);
+  assert.equal((await remove(b, stuck.address)).status, 401);
+  const removed = await remove(b, stuck.address, headers);
+  assert.equal(removed.status, 200);
+  assert.deepEqual((await removed.json()).members, [owner.address, remoteMember.address].sort());
+  const sent = await ok(a, 'POST', '/local/messages', { group_id: room.id, kind: 'message', body: { text: 'After removal' } }, owner.token);
+  assert.deepEqual(sent.deliveries.map(delivery => delivery.to), [remoteMember.address]);
+  assert.equal((await local(a, 'POST', '/local/messages', { group_id: room.id, kind: 'message', body: { text: 'Still here?' } }, stuck.token)).status, 404);
+
+  // Agents on a paired host cannot remove members, even by naming a console-like actor elsewhere.
+  const forged = { ...bToA, nodeId: b.info.node_id, method: 'POST', path: `/v0/groups/${room.id}/remove` };
+  await assert.rejects(requestPeer(bToA, { ...forged, body: { actor: remoteMember.address, member: owner.address } }), { status: 403 });
+  await assert.rejects(requestPeer(bToA, { ...forged, body: { actor: `${a.info.node_id}/${CONSOLE_OPERATOR_ID}`, member: remoteMember.address } }), { status: 403 });
+
+  // The host's own console manages its rooms without joining them.
+  const own = await signInConsole(a);
+  assert.equal((await remove(a, remoteMember.address, own.headers)).status, 200);
+  const local_ = await fetch(a.daemon.uiUrl + '/api/overview', { headers: own.headers }).then(response => response.json());
+  assert.deepEqual(local_.conversations.find(item => item.group_id === room.id).members, [owner.address]);
+});
+
 test('console history is unavailable through scoped pairings and without peer authentication', async t => {
   const [a, b] = await fixture(t);
   const { bToA } = await pair(a, b);
@@ -840,6 +878,8 @@ test('console history is unavailable through scoped pairings and without peer au
   const { headers } = await signInConsole(b);
   const overview = await fetch(b.daemon.uiUrl + '/api/overview', { headers }).then(response => response.json());
   assert.deepEqual(overview.conversations, []);
+  const removal = await consolePost(b, '/api/groups/remove', { group_id: room.id, member: owner.address }, headers);
+  assert.equal(removal.status, 404);
 });
 
 test('a signed-in console uses its stable human identity to join a local group and DM an agent', async t => {

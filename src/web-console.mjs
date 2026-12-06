@@ -54,10 +54,11 @@ function downloadName(name) {
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(name ?? 'attachment')}`;
 }
 
-export async function startWebConsole({ overview, conversation, joinGroup, sendMessage, sendUpload, attachment, envelopeBytes = LIMITS.envelopeBytes }) {
+export async function startWebConsole({ overview, conversation, joinGroup, removeMember, sendMessage, sendUpload, attachment, envelopeBytes = LIMITS.envelopeBytes }) {
   const sessions = new Set();
   const writes = new Map([
     ['/api/groups/join', { handle: joinGroup, status: 200 }],
+    ['/api/groups/remove', { handle: removeMember, status: 200 }],
     ['/api/messages', { handle: sendMessage, status: 201 }],
   ]);
   let token = freshSecret(), tokenKey = secretKey(token);

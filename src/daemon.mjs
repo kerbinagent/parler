@@ -345,6 +345,19 @@ export async function startDaemon({
     return { group_id: joined.id };
   }
 
+  async function removeConsoleMember(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).sort().join() !== 'group_id,member') {
+      fail('INVALID_INPUT', 'Provide a group ID and a member address');
+    }
+    const groupId = consoleGroupId(input.group_id);
+    address(input.member);
+    const session = consoleOperator();
+    const room = await view.managedRoom(groupId);
+    if (!room) fail('NOT_FOUND', 'Group not found', 404);
+    const updated = await groups.removeMember(session, room, input.member);
+    return { group_id: updated.id, members: updated.members };
+  }
+
   function consoleEnvelope(input, session) {
     if (!input || typeof input !== 'object' || Array.isArray(input)
         || Object.keys(input).some(key => !['to', 'group_id', 'text', 'mentions', 'attachments'].includes(key)) || typeof input.text !== 'string') {
@@ -541,6 +554,7 @@ export async function startDaemon({
         const input = await readJson(request, config.limits.envelopeBytes);
         const group = await findGroup(session, input.group);
         if (input.action === 'invite') await refreshGroupContacts(input.members);
+        if (input.action === 'remove') await refreshGroupContacts([input.member]);
         json(response, 200, await groups.operate(session, group.id, input.action, input)); return;
       }
       const groupRoute = /^\/local\/groups\/([A-Za-z0-9_-]+)$/.exec(route);
@@ -805,12 +819,13 @@ export async function startDaemon({
 
   try {
     store = new Store({ stateDir, nodeId: config.node_id, limits: config.limits, timing: config.timing });
-    groups = new Groups({ store, nodeId: config.node_id, requestPeer, peerFor: id => peerMap.get(id), onChange: () => { dirty = true; } });
+    groups = new Groups({ store, nodeId: config.node_id, requestPeer, peerFor: id => peerMap.get(id),
+      consolePeer: permitsConsoleHistory, onChange: () => { dirty = true; } });
     view = createConversationView({ store, groups, label: config.label, peerLabel: id => peerMap.get(id)?.label,
       requestPeer, consolePeers: () => [...peerMap.values()].filter(permitsConsoleHistory),
     });
     webConsole = await startWebConsole({ overview: () => view.overview(consoleOperator({ readOnly: true })),
-      conversation: view.conversation, joinGroup: joinConsoleGroup, sendMessage: sendConsoleMessage,
+      conversation: view.conversation, joinGroup: joinConsoleGroup, removeMember: removeConsoleMember, sendMessage: sendConsoleMessage,
       sendUpload: sendConsoleUpload, attachment: consoleAttachment, envelopeBytes: config.limits.envelopeBytes,
     });
     if (codexWake) wakeWorker = createCodexWakeWorker({ stateDir, store, command: codexCommand });

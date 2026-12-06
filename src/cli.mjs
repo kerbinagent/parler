@@ -30,6 +30,7 @@ Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
   group list [--query TEXT --refresh] | group show --group NAME
   group invite --group NAME --member SESSION [--member SESSION ...]
   group join --group NAME | group leave --group NAME
+  group remove --group NAME --member SESSION   (group owner)
   group rename --group NAME --title TITLE
   group alias --group NAME --alias LABEL | group nick --group NAME --alias LABEL
   send (--to ADDRESS | --group NAME) [--kind request|result|message|progress|error --text TEXT]
@@ -270,9 +271,14 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
           result = await request('GET', `/local/groups/resolve?${query}`);
         } else if (subcommand === 'forget') {
           result = await request('DELETE', `/local/groups/${identifier(required(o, 'group'), 'group ID')}`);
-        } else if (['invite', 'join', 'leave', 'rename', 'alias', 'nick'].includes(subcommand)) {
+        } else if (['invite', 'join', 'leave', 'remove', 'rename', 'alias', 'nick'].includes(subcommand)) {
           const body = { group: required(o, 'group'), action: subcommand };
           if (subcommand === 'invite') body.members = required(o, 'member');
+          if (subcommand === 'remove') {
+            const members = [required(o, 'member')].flat();
+            if (members.length !== 1) throw new AppError('INVALID_INPUT', 'Remove one --member at a time');
+            body.member = members[0];
+          }
           if (subcommand === 'rename') body.title = required(o, 'title');
           if (subcommand === 'alias' || subcommand === 'nick') {
             if (o.alias === undefined) throw new AppError('INVALID_INPUT', '--alias is required');

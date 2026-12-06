@@ -253,6 +253,7 @@ export function createConversationView({
     const sessions = store.directorySessions().map(session => ({
       address: session.address, title: session.title, client_kind: session.client_kind,
       presence: session.presence, activity: session.activity, task_summary: session.task_summary,
+      ...(typeof session.last_seen_at === 'string' && { last_seen_at: session.last_seen_at }),
       host_label: session.node_id === store.nodeId ? label : peerLabel(session.node_id) ?? session.node_id,
     }));
     const names = new Map(sessions.map(session => [session.address, session.title]));
@@ -272,6 +273,8 @@ export function createConversationView({
         membership: room.members.some(member => localMembers.has(member)) ? 'joined' : room.membership ?? 'discoverable',
         operator_joined: Boolean(operator && room.members.includes(operator.address)),
         can_join: Boolean(operator && room.version === 1 && groups.canJoin?.(room, operator)),
+        ...(room.version === 1 && { owner: room.owner }),
+        can_remove: Boolean(operator && groups.canRemove?.(room, operator)),
         last_message: null, updated_at: null, message_count: 0,
       });
     }
@@ -395,6 +398,21 @@ export function createConversationView({
     return formatPage(page.entries, page.hasOlder);
   }
 
+  // The managed roster the console shows for a group: local, or from its paired authority.
+  async function managedRoom(id) {
+    const find = () => {
+      const stored = roomsById().get(id);
+      const remote = remoteRooms().get(id)?.room;
+      return !stored || (remote && remote.revision > stored.revision) ? remote ?? stored : stored;
+    };
+    let room = find();
+    if (!room) {
+      await refreshDirectories();
+      room = find();
+    }
+    return room?.version === 1 ? room : undefined;
+  }
+
   async function conversation(id, before) {
     if (/^direct-[a-f0-9]{64}$/.test(id)) return directConversation(id, before);
     if (!/^group-[a-f0-9]{64}$/.test(id)) fail('NOT_FOUND', 'Conversation not found', 404);
@@ -418,5 +436,5 @@ export function createConversationView({
     return formatPage(entries, entries.length > PAGE_SIZE || local.hasOlder || remote?.hasOlder);
   }
 
-  return { overview, conversation, peerOverview, peerConversation };
+  return { overview, conversation, managedRoom, peerOverview, peerConversation };
 }

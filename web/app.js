@@ -75,6 +75,7 @@ const iconPaths = {
   address: ['M5 9h15', 'M4 15h15', 'M10.5 3.5 8.5 20.5', 'M15.5 3.5l-2 17'],
   download: ['M12 4v11.5', 'M7.5 11 12 15.5 16.5 11', 'M5 19.5h14'],
   close: ['m6 6 12 12', 'M18 6 6 18'],
+  removeMember: ['M15.5 19.5v-1a4 4 0 0 0-4-4h-5a4 4 0 0 0-4 4v1', 'M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z', 'M16 11h5.5'],
   task: ['M9 4.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-13a2 2 0 0 0-2-2h-2', 'M9 3.5h6v3H9z', 'M8.5 12h7', 'M8.5 16h5'],
 };
 
@@ -203,7 +204,123 @@ async function openLightbox(hash, name, returnFocus) {
   bar.lastElementChild.focus();
 }
 
+// Confirmation before removing a group member. Sessions that Parler has not
+// seen close get a warning, since they may still be running.
+let dialog;
+function closeDialog() {
+  if (!dialog) return;
+  const { element, returnFocus } = dialog;
+  dialog = undefined;
+  element.remove();
+  if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
+}
+
+function lastSeen(session) {
+  const date = dateFor(session?.last_seen_at);
+  if (!date) return '';
+  const minutes = Math.round((Date.now() - date.getTime()) / 60000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return minutes + (minutes === 1 ? ' minute ago' : ' minutes ago');
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return hours + (hours === 1 ? ' hour ago' : ' hours ago');
+  return 'on ' + dayFormat.format(date) + ' at ' + timeFormat.format(date);
+}
+
+function removalWarning(session, name) {
+  if (session?.presence === 'closed') return '';
+  if (!session) return `This host can't see ${name}'s session status, so it may still be running.`;
+  if (session.presence === 'online') {
+    return `${name} is online${session.activity === 'working' ? ' and working' : ''} right now. It may still be using this group.`;
+  }
+  const seen = lastSeen(session);
+  return `${name} was last seen ${seen || 'a while ago'}. Its client may have exited without reporting it, or the session may come back.`;
+}
+
+function removalError(error) {
+  if (error?.status === 401) return 'Your console sign-in expired. Sign in again.';
+  if (error?.status === 403) return 'This console can\'t remove members from this group.';
+  if (error?.status === 404) return 'That session is no longer in this group.';
+  if (error?.status === 503 || !error?.status) return 'Couldn\'t reach the host for this group. Try again when it\'s online.';
+  return 'Couldn\'t remove this member. Try again.';
+}
+
+function openRemoval(chat, member, returnFocus) {
+  closeDialog();
+  const session = state.sessions.get(member);
+  const name = nameFor(member, chat);
+  const warning = removalWarning(session, name);
+  const element = node('div', 'dialog-backdrop');
+  const panel = node('div', 'dialog');
+  panel.setAttribute('role', 'alertdialog');
+  panel.setAttribute('aria-modal', 'true');
+  panel.setAttribute('aria-labelledby', 'dialog-title');
+  panel.setAttribute('aria-describedby', 'dialog-body');
+  const heading = node('div', 'dialog-heading');
+  const title = node('h2', '', 'Remove ' + name + '?');
+  title.id = 'dialog-title';
+  heading.append(avatar(name, { identity: member, size: 'medium', presence: session?.presence }), title);
+  const body = node('p', 'dialog-body',
+    `${name} will stop receiving messages in \u201c${displayChatTitle(chat)}\u201d. Messages it already sent stay in the history.`);
+  body.id = 'dialog-body';
+  panel.append(heading, body);
+  if (warning) {
+    const callout = node('div', 'dialog-warning');
+    const copy = node('div');
+    copy.append(node('strong', '', 'Not marked as closed yet'), node('span', '', warning));
+    callout.append(icon('alert'), copy);
+    panel.append(callout);
+  }
+  const failure = node('p', 'dialog-error');
+  failure.setAttribute('role', 'alert');
+  failure.hidden = true;
+  const actions = node('div', 'dialog-actions');
+  const cancel = node('button', 'button button-text', 'Cancel');
+  cancel.type = 'button';
+  const confirm = node('button', 'button button-danger', warning ? 'Remove anyway' : 'Remove');
+  confirm.type = 'button';
+  actions.append(cancel, confirm);
+  panel.append(failure, actions);
+  element.append(panel);
+
+  const epoch = state.epoch;
+  async function submit() {
+    cancel.disabled = confirm.disabled = true;
+    confirm.textContent = 'Removing\u2026';
+    failure.hidden = true;
+    try {
+      const result = await request('/api/groups/remove', { method: 'POST', body: { group_id: chat.group_id, member } });
+      if (epoch !== state.epoch) return;
+      const current = state.overview?.conversations.find(item => item.id === chat.id);
+      if (current && Array.isArray(result?.members)) current.members = result.members;
+      closeDialog();
+      renderSelection();
+      refreshAfterAction();
+    } catch (error) {
+      if (epoch !== state.epoch || dialog?.element !== element) return;
+      failure.textContent = removalError(error);
+      failure.hidden = false;
+      cancel.disabled = confirm.disabled = false;
+      confirm.textContent = warning ? 'Remove anyway' : 'Remove';
+    }
+  }
+  element.addEventListener('click', event => {
+    if (event.target === element && !confirm.disabled) closeDialog();
+  });
+  cancel.addEventListener('click', closeDialog);
+  confirm.addEventListener('click', () => void submit());
+  panel.addEventListener('keydown', event => {
+    if (event.key !== 'Tab') return;
+    const first = cancel, last = confirm;
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  });
+  document.body.append(element);
+  dialog = { element, returnFocus };
+  (warning ? cancel : confirm).focus();
+}
+
 function lock(message) {
+  closeDialog();
   releaseAttachments();
   state.epoch++;
   state.busy = false;
@@ -359,7 +476,7 @@ function presenceAccent(session) {
 function presenceDisplay(session) {
   if (session?.presence === 'closed') return 'Closed';
   if (session?.address && session.address === state.overview?.operator?.address) return 'You';
-  if (session?.presence === 'stale') return 'Last seen earlier';
+  if (session?.presence === 'stale') return 'Last seen ' + (lastSeen(session) || 'earlier');
   if (session?.presence !== 'online') return 'Presence unknown';
   return session.activity === 'working' ? 'Working' : session.activity === 'idle' ? 'Idle' : 'Online';
 }
@@ -648,10 +765,12 @@ function updateDetails(chat) {
   get('layout').classList.toggle('details-open', open);
   if (!open) return;
 
+  const operator = state.overview?.operator?.address;
   const members = (chat.members ?? []).map(member => {
     const session = state.sessions.get(member);
     return { member, name: nameFor(member, chat), presence: session?.presence, accent: presenceAccent(session),
-      detail: session ? presenceDisplay(session).toLocaleLowerCase() + ' · ' + clientDisplay(session) : 'session' };
+      detail: session ? presenceDisplay(session).toLocaleLowerCase() + ' · ' + clientDisplay(session) : 'session',
+      removable: Boolean(chat.can_remove && member !== chat.owner && member !== operator) };
   });
   const title = displayChatTitle(chat);
   const overview = chatSummary(chat);
@@ -671,7 +790,8 @@ function updateDetails(chat) {
   const section = node('section', 'detail-section');
   const list = node('ul', 'member-list');
   for (const member of members) {
-    const entry = node('li');
+    const entry = node('li', 'member-row');
+    entry.dataset.presence = member.presence ?? 'unknown';
     const button = profileButton(member.member, member.name, 'member');
     const text = node('span', 'member-copy');
     const detail = node('span', 'member-subtitle', member.detail);
@@ -679,10 +799,26 @@ function updateDetails(chat) {
     text.append(node('span', 'member-name', member.name), detail);
     button.append(avatar(member.name, { identity: member.member, size: 'medium', presence: member.presence }), text);
     entry.append(button);
+    if (member.removable) {
+      const remove = node('button', 'icon-button member-remove');
+      remove.type = 'button';
+      remove.dataset.removeMember = member.member;
+      remove.setAttribute('aria-label', 'Remove ' + member.name + ' from the group');
+      remove.title = 'Remove from group';
+      remove.append(icon('removeMember'));
+      entry.append(remove);
+    }
     list.append(entry);
   }
   const count = members.length;
-  section.append(node('h3', 'detail-heading', count + (count === 1 ? ' member' : ' members')), list);
+  section.append(node('h3', 'detail-heading', count + (count === 1 ? ' member' : ' members')));
+  const closed = members.filter(member => member.removable && member.presence === 'closed').length;
+  if (closed) {
+    section.append(node('p', 'member-note', closed === 1
+      ? 'One member\u2019s session is closed. Remove it so the group stops sending it messages.'
+      : closed + ' members\u2019 sessions are closed. Remove them so the group stops sending them messages.'));
+  }
+  section.append(list);
   get('details-content').replaceChildren(summary, section);
 }
 
@@ -1731,6 +1867,12 @@ get('session-profile').addEventListener('click', event => {
 });
 
 get('details-content').addEventListener('click', event => {
+  const remove = event.target.closest('button[data-remove-member]');
+  const chat = selectedChat();
+  if (remove && chat?.can_remove) {
+    openRemoval(chat, remove.dataset.removeMember, remove);
+    return;
+  }
   const button = event.target.closest('button[data-profile]');
   if (button) openProfile(button.dataset.profile);
 });
@@ -1862,6 +2004,10 @@ get('jump-latest').addEventListener('click', () => {
 
 document.addEventListener('keydown', event => {
   if (!state.overview) return;
+  if (event.key === 'Escape' && dialog) {
+    if (!dialog.element.querySelector('button:disabled')) closeDialog();
+    return;
+  }
   if (event.key === 'Escape' && lightbox) {
     closeLightbox();
     return;
