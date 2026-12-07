@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  CONSOLE_OPERATOR_ID, MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, address, canonicalJson, cleanText, fail, groupRoster, identifier, managedGroupId,
+  CONSOLE_OPERATOR_ID, MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, address, canonicalJson, cleanText, fail, groupAdmin, groupRoster, identifier, managedGroupId,
 } from './common.mjs';
 
 const REMOTE_ACTIONS = new Set(['invite', 'join', 'leave', 'remove', 'rename', 'nick']);
@@ -219,7 +219,7 @@ export class Groups {
   #applyChange(room, actor, action, input, { allowPrivateJoin = false, manager = false } = {}) {
     const joined = room.members.includes(actor);
     if (action === 'remove') {
-      if (room.owner !== actor && !manager) fail('FORBIDDEN', 'Only the group owner or the host operator can remove members', 403);
+      if (groupAdmin(room) !== actor && !manager) fail('FORBIDDEN', 'Only the group owner or the host operator can remove members', 403);
     } else if (!joined && (action !== 'join' || (!room.open && !allowPrivateJoin))) fail('FORBIDDEN', 'Join the group before changing it', 403);
     const next = { ...room };
     switch (action) {
@@ -227,11 +227,11 @@ export class Groups {
         next.members = [...new Set([...room.members, actor])].sort();
         break;
       case 'invite':
-        if (room.owner !== actor) fail('FORBIDDEN', 'Only the group owner can invite members', 403);
+        if (groupAdmin(room) !== actor) fail('FORBIDDEN', 'Only the group owner can invite members', 403);
         next.members = [...new Set([...room.members, ...this.#memberAddresses(input.members)])].sort();
         break;
       case 'leave':
-        if (room.owner === actor) fail('FORBIDDEN', 'The group owner remains a member', 403);
+        if (groupAdmin(room) === actor) fail('FORBIDDEN', 'The group owner remains a member until ownership moves to someone else', 403);
         next.members = room.members.filter(member => member !== actor);
         next.aliases = { ...room.aliases };
         delete next.aliases[actor];
@@ -239,9 +239,16 @@ export class Groups {
       case 'remove': {
         const member = input.member;
         address(member);
-        if (member === room.owner) fail('FORBIDDEN', 'The group owner cannot be removed', 403);
         if (!room.members.includes(member)) fail('NOT_FOUND', 'That session is not a member of this group', 404);
         next.members = room.members.filter(entry => entry !== member);
+        if (member === groupAdmin(room)) {
+          // The room keeps its ID and authority host; only ownership moves.
+          if (input.new_owner === undefined) fail('OWNER_REQUIRED', 'Choose a new owner before removing the group owner', 409);
+          address(input.new_owner);
+          if (!next.members.includes(input.new_owner)) fail('INVALID_INPUT', 'The new owner must be another member of the group');
+          next.admin = input.new_owner;
+          if (next.admin === room.owner) delete next.admin;
+        } else if (input.new_owner !== undefined) fail('INVALID_INPUT', 'Only removing the group owner assigns a new owner');
         next.aliases = { ...room.aliases };
         delete next.aliases[member];
         break;
@@ -284,8 +291,9 @@ export class Groups {
     if (action === 'rename') payload.title = cleanText(input.title, 'group title', 80);
     if (action === 'nick') payload.alias = cleanText(input.alias, 'group nickname', 80, { allowEmpty: true });
     if (action === 'remove') {
-      if (!this.canRemove(room, session) && room.owner !== session.address) fail('FORBIDDEN', 'Only the group owner or the host operator can remove members', 403);
+      if (!this.canRemove(room, session) && groupAdmin(room) !== session.address) fail('FORBIDDEN', 'Only the group owner or the host operator can remove members', 403);
       payload.member = this.#memberAddresses([input.member], { names: true })[0];
+      if (input.new_owner !== undefined) payload.new_owner = this.#memberAddresses([input.new_owner], { names: true })[0];
     }
     const { nodeId } = address(room.owner);
     let updated;
@@ -306,11 +314,12 @@ export class Groups {
   // Console removal. A paired authority's private room may be known here only
   // from its console directory, so the caller passes the roster it displayed;
   // the authority applies the change against its own current record.
-  async removeMember(session, input, member) {
+  async removeMember(session, input, member, newOwner) {
     this.#local(session, { active: true });
     const room = groupRoster(input);
     if (!this.canRemove(room, session)) fail('FORBIDDEN', 'This console cannot manage members of that group', 403);
     const payload = { actor: session.address, member: this.#memberAddresses([member])[0] };
+    if (newOwner !== undefined) payload.new_owner = this.#memberAddresses([newOwner])[0];
     const { nodeId } = address(room.owner);
     if (nodeId === this.nodeId) return this.#applyChange(this.#hosted(room.id), session.address, 'remove', payload, { manager: true });
     const peer = this.#requirePeer(room, session);

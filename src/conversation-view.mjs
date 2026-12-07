@@ -1,5 +1,5 @@
 import {
-  address, CONSOLE_OPERATOR_ID, fail, filename, groupRoster, identifier, LIMITS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, messageMentions,
+  address, CONSOLE_OPERATOR_ID, fail, filename, groupAdmin, groupRoster, identifier, LIMITS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, messageMentions,
 } from './common.mjs';
 import { ARCHIVED_SQL, directConversationId, groupConversationId } from './history.mjs';
 
@@ -139,6 +139,8 @@ export function createConversationView({
       return [room.id, room];
     }));
     for (const room of groups.hostRooms()) rooms.set(room.id, room);
+    // This console manages every room its daemon hosts, even with no local member left.
+    for (const room of hostedRooms()) rooms.set(room.id, room);
     return rooms;
   }
 
@@ -273,7 +275,7 @@ export function createConversationView({
         membership: room.members.some(member => localMembers.has(member)) ? 'joined' : room.membership ?? 'discoverable',
         operator_joined: Boolean(operator && room.members.includes(operator.address)),
         can_join: Boolean(operator && room.version === 1 && groups.canJoin?.(room, operator)),
-        ...(room.version === 1 && { owner: room.owner }),
+        ...(room.version === 1 && { owner: groupAdmin(room) }),
         can_remove: Boolean(operator && groups.canRemove?.(room, operator)),
         last_message: null, updated_at: null, message_count: 0,
       });

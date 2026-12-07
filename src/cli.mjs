@@ -9,7 +9,7 @@ const valueOptions = new Set([
   'state', 'session', 'client', 'format', 'label', 'listen', 'port', 'network-mode', 'worker-interval-ms',
   'for', 'output', 'native-id', 'workspace', 'title', 'project-label', 'task-summary', 'tag', 'query',
   'client-kind', 'project', 'peer', 'to', 'kind', 'text', 'reply-to', 'conversation-id', 'ttl-seconds',
-  'attach', 'json', 'limit', 'wait-seconds', 'message', 'delivery-token', 'inline-ref', 'attachment', 'group', 'member', 'alias', 'socket',
+  'attach', 'json', 'limit', 'wait-seconds', 'message', 'delivery-token', 'inline-ref', 'attachment', 'group', 'member', 'new-owner', 'alias', 'socket',
 ]);
 const repeatOptions = new Set(['attach', 'tag', 'member']);
 const HELP = `Parler: private session messages and attachments
@@ -30,7 +30,7 @@ Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
   group list [--query TEXT --refresh] | group show --group NAME
   group invite --group NAME --member SESSION [--member SESSION ...]
   group join --group NAME | group leave --group NAME
-  group remove --group NAME --member SESSION   (group owner)
+  group remove --group NAME --member SESSION [--new-owner SESSION]   (group owner)
   group rename --group NAME --title TITLE
   group alias --group NAME --alias LABEL | group nick --group NAME --alias LABEL
   send (--to ADDRESS | --group NAME) [--kind request|result|message|progress|error --text TEXT]
@@ -278,6 +278,7 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
             const members = [required(o, 'member')].flat();
             if (members.length !== 1) throw new AppError('INVALID_INPUT', 'Remove one --member at a time');
             body.member = members[0];
+            if (o['new-owner'] !== undefined) body.new_owner = o['new-owner'];
           }
           if (subcommand === 'rename') body.title = required(o, 'title');
           if (subcommand === 'alias' || subcommand === 'nick') {

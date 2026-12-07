@@ -238,6 +238,8 @@ function removalWarning(session, name) {
 
 function removalError(error) {
   if (error?.status === 401) return 'Your console sign-in expired. Sign in again.';
+  if (error?.status === 409) return 'Choose a new owner first.';
+  if (error?.status === 400) return 'Choose another current member as the new owner.';
   if (error?.status === 403) return 'This console can\'t remove members from this group.';
   if (error?.status === 404) return 'That session is no longer in this group.';
   if (error?.status === 503 || !error?.status) return 'Couldn\'t reach the host for this group. Try again when it\'s online.';
@@ -249,6 +251,7 @@ function openRemoval(chat, member, returnFocus) {
   const session = state.sessions.get(member);
   const name = nameFor(member, chat);
   const warning = removalWarning(session, name);
+  const owner = member === chat.owner;
   const element = node('div', 'dialog-backdrop');
   const panel = node('div', 'dialog');
   panel.setAttribute('role', 'alertdialog');
@@ -260,9 +263,40 @@ function openRemoval(chat, member, returnFocus) {
   title.id = 'dialog-title';
   heading.append(avatar(name, { identity: member, size: 'medium', presence: session?.presence }), title);
   const body = node('p', 'dialog-body',
-    `${name} will stop receiving messages in \u201c${displayChatTitle(chat)}\u201d. Messages it already sent stay in the history.`);
+    `${name} will stop receiving messages in \u201c${displayChatTitle(chat)}\u201d. Messages it already sent stay in the history.`
+    + (owner ? ` ${name} owns this group, so choose who owns it next. The new owner can invite and remove members.` : ''));
   body.id = 'dialog-body';
   panel.append(heading, body);
+  // Removing the owner hands the group to another member.
+  let newOwner = '';
+  const picker = owner ? node('fieldset', 'owner-picker') : null;
+  if (picker) {
+    picker.append(node('legend', '', 'New owner'));
+    const candidates = (chat.members ?? []).filter(entry => entry !== member);
+    const eligible = candidates.filter(entry => state.sessions.get(entry)?.presence !== 'closed');
+    if (!candidates.length) picker.append(node('p', 'owner-empty', 'There\u2019s no one else in this group to take over.'));
+    for (const candidate of candidates) {
+      const candidateSession = state.sessions.get(candidate);
+      const candidateName = nameFor(candidate, chat);
+      const closed = candidateSession?.presence === 'closed';
+      const option = node('label', 'owner-option');
+      const input = node('input');
+      input.type = 'radio';
+      input.name = 'new-owner';
+      input.value = candidate;
+      input.disabled = closed;
+      if (eligible.length === 1 && eligible[0] === candidate) {
+        input.checked = true;
+        newOwner = candidate;
+      }
+      const copy = node('span', 'owner-copy');
+      copy.append(node('span', 'owner-name', candidateName), node('span', 'owner-detail', candidateSession
+        ? presenceDisplay(candidateSession).toLocaleLowerCase() + ' \u00b7 ' + clientDisplay(candidateSession) : 'session'));
+      option.append(input, avatar(candidateName, { identity: candidate, size: 'small', presence: candidateSession?.presence }), copy);
+      picker.append(option);
+    }
+    panel.append(picker);
+  }
   if (warning) {
     const callout = node('div', 'dialog-warning');
     const copy = node('div');
@@ -276,22 +310,33 @@ function openRemoval(chat, member, returnFocus) {
   const actions = node('div', 'dialog-actions');
   const cancel = node('button', 'button button-text', 'Cancel');
   cancel.type = 'button';
-  const confirm = node('button', 'button button-danger', warning ? 'Remove anyway' : 'Remove');
+  const confirmLabel = warning ? 'Remove anyway' : 'Remove';
+  const confirm = node('button', 'button button-danger', confirmLabel);
   confirm.type = 'button';
+  confirm.disabled = owner && !newOwner;
+  picker?.addEventListener('change', event => {
+    newOwner = event.target.value;
+    confirm.disabled = false;
+  });
   actions.append(cancel, confirm);
   panel.append(failure, actions);
   element.append(panel);
 
   const epoch = state.epoch;
   async function submit() {
+    if (owner && !newOwner) return;
     cancel.disabled = confirm.disabled = true;
+    if (picker) picker.disabled = true;
     confirm.textContent = 'Removing\u2026';
     failure.hidden = true;
     try {
-      const result = await request('/api/groups/remove', { method: 'POST', body: { group_id: chat.group_id, member } });
+      const result = await request('/api/groups/remove', {
+        method: 'POST', body: { group_id: chat.group_id, member, ...(owner && { new_owner: newOwner }) },
+      });
       if (epoch !== state.epoch) return;
       const current = state.overview?.conversations.find(item => item.id === chat.id);
       if (current && Array.isArray(result?.members)) current.members = result.members;
+      if (current && typeof result?.owner === 'string') current.owner = result.owner;
       closeDialog();
       renderSelection();
       refreshAfterAction();
@@ -299,8 +344,10 @@ function openRemoval(chat, member, returnFocus) {
       if (epoch !== state.epoch || dialog?.element !== element) return;
       failure.textContent = removalError(error);
       failure.hidden = false;
-      cancel.disabled = confirm.disabled = false;
-      confirm.textContent = warning ? 'Remove anyway' : 'Remove';
+      cancel.disabled = false;
+      confirm.disabled = owner && !newOwner;
+      if (picker) picker.disabled = false;
+      confirm.textContent = confirmLabel;
     }
   }
   element.addEventListener('click', event => {
@@ -310,13 +357,15 @@ function openRemoval(chat, member, returnFocus) {
   confirm.addEventListener('click', () => void submit());
   panel.addEventListener('keydown', event => {
     if (event.key !== 'Tab') return;
-    const first = cancel, last = confirm;
+    const focusable = [...panel.querySelectorAll('input:not(:disabled), button:not(:disabled)')];
+    const first = focusable[0], last = focusable.at(-1);
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   });
   document.body.append(element);
   dialog = { element, returnFocus };
-  (warning ? cancel : confirm).focus();
+  const firstChoice = picker?.querySelector('input:checked') ?? picker?.querySelector('input:not(:disabled)');
+  (firstChoice ?? (warning || confirm.disabled ? cancel : confirm)).focus();
 }
 
 function lock(message) {
@@ -769,8 +818,9 @@ function updateDetails(chat) {
   const members = (chat.members ?? []).map(member => {
     const session = state.sessions.get(member);
     return { member, name: nameFor(member, chat), presence: session?.presence, accent: presenceAccent(session),
-      detail: session ? presenceDisplay(session).toLocaleLowerCase() + ' · ' + clientDisplay(session) : 'session',
-      removable: Boolean(chat.can_remove && member !== chat.owner && member !== operator) };
+      detail: (member === chat.owner ? 'owner · ' : '')
+        + (session ? presenceDisplay(session).toLocaleLowerCase() + ' · ' + clientDisplay(session) : 'session'),
+      removable: Boolean(chat.can_remove && member !== operator) };
   });
   const title = displayChatTitle(chat);
   const overview = chatSummary(chat);

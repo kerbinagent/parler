@@ -92,6 +92,7 @@ function groupMembers(members, minimum) {
     if (index > 0 && members[index - 1] >= member) fail('INVALID_INPUT', 'Group members must be sorted and unique');
   }
 }
+export function groupAdmin(room) { return room.admin ?? room.owner; }
 export function groupRoster(group) {
   if (!group || typeof group !== 'object' || Array.isArray(group)) fail('INVALID_INPUT', 'Invalid group roster');
   const { id, nonce, title, members } = group;
@@ -100,8 +101,12 @@ export function groupRoster(group) {
   if (group.version === 1) {
     const { owner, revision, open, aliases } = group;
     address(owner);
+    // owner is the creator: it fixes the room ID and its authority host. admin
+    // is the member who currently owns the room, once ownership has moved.
+    const admin = group.admin === undefined || group.admin === owner ? undefined : group.admin;
+    if (admin !== undefined) address(admin);
     groupMembers(members, 1);
-    if (id !== managedGroupId({ owner, nonce }) || !members.includes(owner)) fail('INVALID_INPUT', 'Invalid managed group identity');
+    if (id !== managedGroupId({ owner, nonce }) || !members.includes(admin ?? owner)) fail('INVALID_INPUT', 'Invalid managed group identity');
     if (!Number.isSafeInteger(revision) || revision < 1 || typeof open !== 'boolean') fail('INVALID_INPUT', 'Invalid managed group metadata');
     if (!aliases || typeof aliases !== 'object' || Array.isArray(aliases) || Object.keys(aliases).length > members.length) {
       fail('INVALID_INPUT', 'Invalid managed group aliases');
@@ -110,7 +115,7 @@ export function groupRoster(group) {
       if (!members.includes(member)) fail('INVALID_INPUT', 'Only group members can have nicknames');
       cleanText(alias, 'group nickname', 80);
     }
-    const record = { version: 1, id, owner, nonce, revision, title, members, open, aliases: { ...aliases } };
+    const record = { version: 1, id, owner, ...(admin && { admin }), nonce, revision, title, members, open, aliases: { ...aliases } };
     if (Buffer.byteLength(JSON.stringify(record)) > MAX_GROUP_RECORD_BYTES) fail('LIMIT_EXCEEDED', 'Group metadata is too large', 413);
     return record;
   }

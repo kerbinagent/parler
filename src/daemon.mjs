@@ -6,7 +6,7 @@ import { createReadStream, existsSync, readFileSync, unlinkSync, chmodSync, writ
 import { promises as fs } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
-import { AppError, PROTOCOL, VERSION, CONSOLE_OPERATOR_ID, MAX_RECEIVE_WAIT_SECONDS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, address, identifier, equalSecret, cleanText, groupRoster, canonicalJson, sessionPatch, validateEnvelope, validateAdmissionTime, attachmentManifest, messageMentions, privateEndpoint, fail } from './common.mjs';
+import { AppError, PROTOCOL, VERSION, CONSOLE_OPERATOR_ID, MAX_RECEIVE_WAIT_SECONDS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, address, identifier, equalSecret, cleanText, groupAdmin, groupRoster, canonicalJson, sessionPatch, validateEnvelope, validateAdmissionTime, attachmentManifest, messageMentions, privateEndpoint, fail } from './common.mjs';
 import { loadConfig, saveConfig, privateDirectory, endpointFor, validateCertificate } from './config.mjs';
 import { Store } from './store.mjs';
 import { Groups } from './groups.mjs';
@@ -346,16 +346,18 @@ export async function startDaemon({
   }
 
   async function removeConsoleMember(input) {
-    if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).sort().join() !== 'group_id,member') {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.member !== 'string'
+        || Object.keys(input).some(key => !['group_id', 'member', 'new_owner'].includes(key))) {
       fail('INVALID_INPUT', 'Provide a group ID and a member address');
     }
     const groupId = consoleGroupId(input.group_id);
     address(input.member);
+    if (input.new_owner !== undefined) address(input.new_owner);
     const session = consoleOperator();
     const room = await view.managedRoom(groupId);
     if (!room) fail('NOT_FOUND', 'Group not found', 404);
-    const updated = await groups.removeMember(session, room, input.member);
-    return { group_id: updated.id, members: updated.members };
+    const updated = await groups.removeMember(session, room, input.member, input.new_owner);
+    return { group_id: updated.id, members: updated.members, owner: groupAdmin(updated) };
   }
 
   function consoleEnvelope(input, session) {
