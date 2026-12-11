@@ -195,3 +195,27 @@ test('archived history keeps every direct and group message after retention, pag
   const order = (a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.id < b.id ? -1 : 1);
   assert.deepEqual(tiedMessages.map(message => message.id), tied.sort(order).map(message => message.id));
 });
+
+test('a group message shows its best delivery, so a closed member does not mark it failed', async t => {
+  const host = fixture(t, 'a');
+  const owner = host.session('Owner'), closed = host.session('Closed member'), live = host.session('Live member');
+  const room = host.room(owner, live, 'Delivery status');
+  room.members = [...room.members, closed.address].sort();
+  const copies = (logicalId, outcomes) => outcomes.map(([to, status]) => {
+    const envelope = host.send(owner.address, to.address, logicalId, { group: room, logicalId });
+    host.store.setDeliveryResult(envelope.id, { status });
+    return envelope;
+  });
+  // The closed member's copy is stored first and rejected; the live member read it.
+  copies('mixed', [[closed, 'rejected'], [live, 'acknowledged']]);
+  copies('pending', [[closed, 'rejected'], [live, 'retry']]);
+  copies('lost', [[closed, 'rejected'], [live, 'rejected']]);
+  const id = groupConversationId(room.id);
+  const statuses = async () => Object.fromEntries((await host.view.conversation(id)).messages.map(message => [message.id, message.status]));
+  assert.deepEqual(await statuses(), { mixed: 'acknowledged', pending: 'retry', lost: 'rejected' });
+  // Archived copies keep the best status too, whichever copy retires first.
+  host.advance(8 * 86400000);
+  host.store.maintenance();
+  assert.equal(host.store.stats().messages, 0);
+  assert.deepEqual(await statuses(), { mixed: 'acknowledged', pending: 'expired', lost: 'rejected' });
+});

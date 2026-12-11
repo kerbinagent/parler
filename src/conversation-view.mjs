@@ -1,7 +1,7 @@
 import {
   address, CONSOLE_OPERATOR_ID, fail, filename, groupAdmin, groupRoster, identifier, LIMITS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, messageMentions,
 } from './common.mjs';
-import { ARCHIVED_SQL, directConversationId, groupConversationId } from './history.mjs';
+import { ARCHIVED_SQL, bestStatusSql, directConversationId, groupConversationId } from './history.mjs';
 
 export { directConversationId, groupConversationId };
 
@@ -119,16 +119,17 @@ export function createConversationView({
     FROM messages WHERE json_type(envelope,'$.group') IS NULL`);
   const directHistory = store.db.prepare(`WITH copies AS (
     SELECT rowid AS row_id,sender,id AS logical_id,json_extract(envelope,'$.created_at') AS created_at,
-      row_number() OVER (PARTITION BY sender,id ORDER BY rowid) AS copy
+      row_number() OVER (PARTITION BY sender,id ORDER BY rowid) AS copy, ${bestStatusSql('sender,id')} AS best_status
     FROM messages WHERE json_type(envelope,'$.group') IS NULL AND ${LIVE_SQL} AND (
       (sender=? AND json_extract(envelope,'$.to')=?) OR (sender=? AND json_extract(envelope,'$.to')=?))
-    ) SELECT row_id,sender,logical_id,created_at FROM copies WHERE copy=1`);
+    ) SELECT row_id,sender,logical_id,created_at,best_status FROM copies WHERE copy=1`);
   const groupHistory = store.db.prepare(`WITH copies AS (
     SELECT rowid AS row_id,sender,json_extract(envelope,'$.group.message_id') AS logical_id,
       json_extract(envelope,'$.created_at') AS created_at,
-      row_number() OVER (PARTITION BY sender,json_extract(envelope,'$.group.message_id') ORDER BY rowid) AS copy
+      row_number() OVER (PARTITION BY sender,json_extract(envelope,'$.group.message_id') ORDER BY rowid) AS copy,
+      ${bestStatusSql("sender,json_extract(envelope,'$.group.message_id')")} AS best_status
     FROM messages WHERE json_extract(envelope,'$.group.id')=? AND ${LIVE_SQL}
-    ) SELECT row_id,sender,logical_id,created_at FROM copies WHERE copy=1`);
+    ) SELECT row_id,sender,logical_id,created_at,best_status FROM copies WHERE copy=1`);
   const byRowId = store.db.prepare('SELECT envelope,status FROM messages WHERE rowid=?');
   const directories = new Map();
   let refreshing;
@@ -342,7 +343,9 @@ export function createConversationView({
     const metadata = [];
     for (const row of liveRows) {
       const key = keyFor(row.created_at, row.sender, row.logical_id);
-      if (!before || compareKeys(key, before) < 0) metadata.push({ load: () => rowMessage(byRowId.get(row.row_id)), key });
+      if (!before || compareKeys(key, before) < 0) {
+        metadata.push({ load: () => rowMessage({ ...byRowId.get(row.row_id), status: row.best_status }), key });
+      }
     }
     for (const row of store.history.page(conversation, before, PAGE_SIZE + 1)) {
       if (before && compareKeys(row.key, before) >= 0) continue;

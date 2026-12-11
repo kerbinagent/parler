@@ -20,6 +20,17 @@ export const ARCHIVED_SQL = `EXISTS (SELECT 1 FROM history h
     WHERE h.logical_id=coalesce(json_extract(messages.envelope,'$.group.message_id'),messages.id)
     AND h.sender=(SELECT id FROM history_addresses WHERE address=messages.sender))`;
 
+// A message sent to several recipients is stored as one copy per recipient.
+// Its status is the best of its copies: read if anyone acknowledged it, failed
+// only when every copy failed (for example, all recipients' sessions closed).
+const STATUS_ORDER = ['acknowledged', 'persisted_remote', 'retry', 'queued', 'expired', 'rejected'];
+const statusRank = status => { const rank = STATUS_ORDER.indexOf(status); return rank < 0 ? STATUS_ORDER.length : rank; };
+export function bestStatusSql(partition) {
+  const rank = STATUS_ORDER.map((status, index) => `WHEN '${status}' THEN ${index}`).join(' ');
+  const name = STATUS_ORDER.map((status, index) => `WHEN ${index} THEN '${status}'`).join(' ');
+  return `CASE min(CASE status ${rank} ELSE ${STATUS_ORDER.length - 1} END) OVER (PARTITION BY ${partition}) ${name} END`;
+}
+
 const PREVIEW_CHARS = 200;
 const MAX_ROOM_MEMBERS = 64;
 const FORMAT_DEFLATE = 1;
@@ -80,6 +91,8 @@ export function createHistory(db, nodeId) {
   const older = db.prepare(`${columns} AND h.created_at<? ORDER BY h.created_at DESC LIMIT ?`);
   const at = db.prepare(`${columns} AND h.created_at=?`);
   const bySeq = db.prepare('SELECT envelope,status FROM history WHERE seq=?');
+  const archivedStatus = db.prepare('SELECT seq,status FROM history WHERE logical_id=? AND sender=?');
+  const setStatus = db.prepare('UPDATE history SET status=? WHERE seq=?');
   const totals = db.prepare('SELECT count(*) AS messages, coalesce(sum(length(envelope)),0) AS compressed_bytes FROM history');
 
   function intern(address) {
@@ -97,8 +110,14 @@ export function createHistory(db, nodeId) {
       addRoom.run(conversation, envelope.group?.id ?? null, title);
       room = roomFor.get(conversation);
     }
-    const added = insert.run(room.room, intern(row.sender), envelope.group?.message_id ?? envelope.id, createdAt, row.status, pack(envelope));
-    if (!added.changes) return false;
+    const logicalId = envelope.group?.message_id ?? envelope.id, sender = intern(row.sender);
+    const added = insert.run(room.room, sender, logicalId, createdAt, row.status, pack(envelope));
+    if (!added.changes) {
+      // Another copy of this message was archived first; keep the better status.
+      const existing = archivedStatus.get(logicalId, sender);
+      if (existing && statusRank(row.status) < statusRank(existing.status)) setStatus.run(row.status, existing.seq);
+      return false;
+    }
     const members = new Set(JSON.parse(room.members));
     for (const member of [envelope.from, envelope.to]) {
       if (typeof member === 'string' && members.size < MAX_ROOM_MEMBERS) members.add(member);
