@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { installLocal } from '../scripts/install-local.mjs';
 import { loadConfig, initState, saveConfig } from '../src/config.mjs';
+import { startDaemon } from '../src/daemon.mjs';
 
 test('local installation preserves existing hooks/settings and is idempotent without starting a daemon', t => {
   const home = mkdtempSync(join(tmpdir(), 'parler-install-'));
@@ -90,4 +91,16 @@ test('configuration written by older releases drops retired limits', t => {
   assert.equal('retainedMessages' in config.limits, false);
   saveConfig(stateDir, config);
   assert.equal('retainedMessages' in JSON.parse(readFileSync(path, 'utf8')).limits, false);
+});
+
+test('the console is served on Tailscale only by a daemon in tailscale network mode', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'parler-ui-tailnet-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  initState({ stateDir, listen: '127.0.0.1' });
+  await assert.rejects(startDaemon({ stateDir, tailscaleUi: {} }), { code: 'INVALID_INPUT', message: /tailscale network mode/ });
+  const config = loadConfig(stateDir);
+  config.network_mode = 'tailscale';
+  saveConfig(stateDir, config);
+  await assert.rejects(startDaemon({ stateDir, tailscaleUi: {} }), { code: 'INVALID_INPUT', message: /Tailscale IPv4 address/ });
+  await assert.rejects(startDaemon({ stateDir, tailscaleUi: { port: config.port } }), { code: 'INVALID_INPUT', message: /peer listener port/ });
 });

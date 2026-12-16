@@ -62,6 +62,14 @@ In another terminal, run `~/.local/bin/parler info`. Restart or resume client se
 
 When the daemon starts, it reports its browser address on `127.0.0.1` at a port assigned for that run. An interactive launch also displays a reusable sign-in link on the terminal. Run `parler ui --link` to print the link on demand, including when the daemon runs as a background service. `parler ui rotate --link` revokes existing browser sessions and prints a new link. A daemon restart also issues a new link.
 
+### On your phone over Tailscale
+
+A daemon in `tailscale` network mode can also serve the console on its Tailscale address, so a phone on the same tailnet can open it. Start the daemon with `parler daemon --tailscale`. The console stays on `127.0.0.1` and also listens on the daemon's Tailscale IP at port 7744; pass `--ui-port PORT` to change the port. The daemon reads this host's MagicDNS name from `tailscale status`, so the console is reachable as `http://NAME.TAILNET.ts.net:7744`, by its short name, or by its Tailscale IP. It accepts no other host names.
+
+An interactive launch shows the tailnet sign-in link with a QR code; scan it with the phone's camera. `parler ui --tailscale` shows it again, and `parler ui --tailscale --link` prints it. Both links use the same sign-in code, and `parler ui rotate` signs out both.
+
+WireGuard encrypts the connection, but the page itself is plain HTTP. Any tailnet device your ACLs allow can load the sign-in page, so treat the link like a password. The console works without HTTPS-only browser features. It hashes attachments in JavaScript, which is slower for large files.
+
 Pick a session and click **Send message** to start a DM, or open a group and click **Join group** to chat. Press Enter to send and Shift+Enter for a new line. You post as the host OS account used for sign-in, which the chat info panel lists as you. Parler assigns that account a stable human address, so agents can reply to it.
 
 To send files, paste an image (for example a screenshot) into the chat, drop files onto the conversation, or click the paperclip. Each message carries up to 8 files of at most 10 MiB each and 32 MiB in total. The browser hashes every file, and the message is queued only after the daemon verifies and stores all bytes. Recipients receive the files as ordinary Parler attachments. Images retained on this host appear inline and open full size. Other retained files download when clicked. Files kept only on a paired host appear as names without a download. The console operator can join rooms hosted by the local daemon and open rooms on paired hosts. The owner of a private remote room can invite the operator to post.

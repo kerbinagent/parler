@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { execFile } from 'node:child_process';
 import https from 'node:https';
 import { randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
@@ -6,7 +7,7 @@ import { createReadStream, existsSync, readFileSync, unlinkSync, chmodSync, writ
 import { promises as fs } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
-import { AppError, PROTOCOL, VERSION, CONSOLE_OPERATOR_ID, MAX_RECEIVE_WAIT_SECONDS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, address, identifier, equalSecret, cleanText, groupAdmin, groupRoster, canonicalJson, sessionPatch, validateEnvelope, validateAdmissionTime, attachmentManifest, messageMentions, privateEndpoint, fail } from './common.mjs';
+import { AppError, PROTOCOL, VERSION, CONSOLE_OPERATOR_ID, MAX_RECEIVE_WAIT_SECONDS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, address, identifier, equalSecret, cleanText, groupAdmin, groupRoster, canonicalJson, sessionPatch, validateEnvelope, validateAdmissionTime, attachmentManifest, messageMentions, privateEndpoint, tailnetIPv4, fail } from './common.mjs';
 import { loadConfig, saveConfig, privateDirectory, endpointFor, validateCertificate } from './config.mjs';
 import { Store } from './store.mjs';
 import { Groups } from './groups.mjs';
@@ -73,6 +74,22 @@ function permitsConsoleHistory(peer) {
   return Boolean(peer.token && peer.endpoint && peer.certificate && peer.incoming_token
     && permit(peer.allowed_sources, '*') && permit(peer.allowed_destinations, '*'));
 }
+export const TAILNET_UI_PORT = 7744;
+// The MagicDNS names a phone on the tailnet can use for this host, read from the
+// local tailscaled. Without them, the console is still reachable by IP.
+function tailscaleNames(address) {
+  return new Promise(resolve => {
+    execFile('tailscale', ['status', '--json'], { timeout: 3000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+      if (error) { resolve([]); return; }
+      try {
+        const self = JSON.parse(stdout).Self;
+        const name = String(self?.DNSName ?? '').replace(/\.$/, '').toLowerCase();
+        if (!self?.TailscaleIPs?.includes(address) || !/^[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$/.test(name)) { resolve([]); return; }
+        resolve([name, name.split('.')[0]]);
+      } catch { resolve([]); }
+    });
+  });
+}
 function operatorTitle() {
   try { return cleanText(userInfo().username, 'operator name', 80).trim(); }
   catch { return 'Host operator'; }
@@ -86,12 +103,22 @@ function peerPublic(peer) {
 }
 
 export async function startDaemon({
-  stateDir = '.parler', workerIntervalMs = 1000, codexWake = process.env.PARLER_CODEX_WAKE !== '0', codexCommand,
+  stateDir = '.parler', workerIntervalMs = 1000, codexWake = process.env.PARLER_CODEX_WAKE !== '0', codexCommand, tailscaleUi,
 } = {}) {
   stateDir = resolve(stateDir);
   if (!Number.isSafeInteger(workerIntervalMs) || workerIntervalMs < 20 || workerIntervalMs > 60000) fail('INVALID_INPUT', 'Worker interval must be 20–60000 milliseconds');
   privateDirectory(stateDir);
   const config = loadConfig(stateDir);
+  // Opt-in: also serve the browser console on this host's Tailscale address.
+  let consoleTailnet;
+  if (tailscaleUi) {
+    const port = tailscaleUi.port ?? TAILNET_UI_PORT;
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535 || port === config.port) fail('INVALID_INPUT', 'Choose a console port other than the peer listener port');
+    if (config.network_mode !== 'tailscale' || !tailnetIPv4(config.listen)) {
+      fail('INVALID_INPUT', 'Serving the console on Tailscale requires a daemon in tailscale network mode that listens on its Tailscale IPv4 address');
+    }
+    consoleTailnet = { address: config.listen, port, names: await tailscaleNames(config.listen) };
+  }
   const admin = readFileSync(join(stateDir, 'admin.token'), 'utf8').trim();
   const certificate = readFileSync(join(stateDir, 'certificate.pem'), 'utf8');
   const socketPath = join(stateDir, 'daemon.sock');
@@ -467,12 +494,13 @@ export async function startDaemon({
       const isAdmin = equalSecret(token, admin);
       if (route === '/local/info' && method === 'GET') {
         if (!isAdmin) fail('FORBIDDEN', 'Admin credential required', 403);
-        json(response, 200, { ...info, ui_url: webConsole.url, codex_wake: !!wakeWorker, storage: store.stats() }); return;
+        json(response, 200, { ...info, ui_url: webConsole.url, ...(webConsole.tailnetUrl && { ui_tailnet_url: webConsole.tailnetUrl }),
+          codex_wake: !!wakeWorker, storage: store.stats() }); return;
       }
       if ((route === '/local/ui/token' || route === '/local/ui/token/rotate') && method === 'POST') {
         if (!isAdmin) fail('FORBIDDEN', 'Admin credential required', 403);
         const code = route.endsWith('/rotate') ? webConsole.rotateToken() : webConsole.issueToken();
-        json(response, 201, { url: webConsole.url, token: code }); return;
+        json(response, 201, { url: webConsole.url, ...(webConsole.tailnetUrl && { tailnet_url: webConsole.tailnetUrl }), token: code }); return;
       }
       if (route === '/local/sessions/register' && method === 'POST') {
         if (!isAdmin) fail('FORBIDDEN', 'Admin credential required', 403);
@@ -828,7 +856,7 @@ export async function startDaemon({
     });
     webConsole = await startWebConsole({ overview: () => view.overview(consoleOperator({ readOnly: true })),
       conversation: view.conversation, joinGroup: joinConsoleGroup, removeMember: removeConsoleMember, sendMessage: sendConsoleMessage,
-      sendUpload: sendConsoleUpload, attachment: consoleAttachment, envelopeBytes: config.limits.envelopeBytes,
+      sendUpload: sendConsoleUpload, attachment: consoleAttachment, envelopeBytes: config.limits.envelopeBytes, tailnet: consoleTailnet,
     });
     if (codexWake) wakeWorker = createCodexWakeWorker({ stateDir, store, command: codexCommand });
     network = https.createServer({ key: readFileSync(join(stateDir, 'private.key')), cert: info.certificate, minVersion: 'TLSv1.2', maxHeaderSize: 16384 }, networkHandler);
@@ -845,7 +873,7 @@ export async function startDaemon({
     if (wakeWorker) wakeTimer = setInterval(checkWake, 1000);
     checkWake();
     void tick();
-    return { close, get networkAddress() { return network.address(); }, socketPath, info, store, uiUrl: webConsole.url, issueUiToken: webConsole.issueToken };
+    return { close, get networkAddress() { return network.address(); }, socketPath, info, store, uiUrl: webConsole.url, uiTailnetUrl: webConsole.tailnetUrl, issueUiToken: webConsole.issueToken };
   } catch (error) { await close(); throw error; }
 }
 

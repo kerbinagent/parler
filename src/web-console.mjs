@@ -54,7 +54,11 @@ function downloadName(name) {
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(name ?? 'attachment')}`;
 }
 
-export async function startWebConsole({ overview, conversation, joinGroup, removeMember, sendMessage, sendUpload, attachment, envelopeBytes = LIMITS.envelopeBytes }) {
+// The console always listens on loopback. With `tailnet` ({ address, port,
+// names }), it also listens on this host's Tailscale address so a phone on the
+// same tailnet can open it. Each listener accepts only its own Host names, which
+// keeps DNS rebinding requests out, and only same-origin writes.
+export async function startWebConsole({ overview, conversation, joinGroup, removeMember, sendMessage, sendUpload, attachment, envelopeBytes = LIMITS.envelopeBytes, tailnet }) {
   const sessions = new Set();
   const writes = new Map([
     ['/api/groups/join', { handle: joinGroup, status: 200 }],
@@ -62,7 +66,8 @@ export async function startWebConsole({ overview, conversation, joinGroup, remov
     ['/api/messages', { handle: sendMessage, status: 201 }],
   ]);
   let token = freshSecret(), tokenKey = secretKey(token);
-  let url, host, closing;
+  let url, tailnetUrl, closing;
+  const servers = [];
 
   function issueToken() { return token; }
 
@@ -90,22 +95,17 @@ export async function startWebConsole({ overview, conversation, joinGroup, remov
     json(response, 200, { session });
   }
 
-  const server = http.createServer({
-    maxHeaderSize: 8192,
-    requestTimeout: 5000,
-    headersTimeout: 5000,
-    keepAliveTimeout: 1000,
-    connectionsCheckingInterval: 1000,
-  }, async (request, response) => {
+  async function handle(hosts, request, response) {
     try {
-      // Matching the expected Host keeps a DNS rebinding request off the local console.
-      if (request.headers.host !== host) fail('INVALID_HOST', 'Use the displayed console URL', 403);
+      // Matching the expected Host keeps a DNS rebinding request off the console.
+      if (!hosts.has(request.headers.host)) fail('INVALID_HOST', 'Use the displayed console URL', 403);
+      const origin = 'http://' + request.headers.host;
       const { method } = request;
-      if ((method === 'POST' || request.headers.origin !== undefined) && request.headers.origin !== url) {
-        fail('INVALID_ORIGIN', 'Open the console at its local URL', 403);
+      if ((method === 'POST' || request.headers.origin !== undefined) && request.headers.origin !== origin) {
+        fail('INVALID_ORIGIN', 'Open the console at its displayed URL', 403);
       }
-      const target = new URL(request.url, url);
-      if (!request.url.startsWith('/') || target.origin !== url) fail('INVALID_INPUT', 'Invalid console request');
+      const target = new URL(request.url, origin);
+      if (!request.url.startsWith('/') || target.origin !== origin) fail('INVALID_INPUT', 'Invalid console request');
       const route = target.pathname;
       const asset = ASSETS.get(route);
       if (method === 'GET' && asset) {
@@ -167,21 +167,46 @@ export async function startWebConsole({ overview, conversation, joinGroup, remov
         message: known ? error.message : 'Console request failed',
       } });
     }
-  });
-  server.on('clientError', (_error, socket) => socket.destroy());
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  host = `127.0.0.1:${server.address().port}`;
-  url = `http://${host}`;
+  }
+
+  async function listen(address, port, names) {
+    const hosts = new Set();
+    const server = http.createServer({
+      maxHeaderSize: 8192,
+      requestTimeout: 5000,
+      headersTimeout: 5000,
+      keepAliveTimeout: 1000,
+      connectionsCheckingInterval: 1000,
+    }, (request, response) => handle(hosts, request, response));
+    server.on('clientError', (_error, socket) => socket.destroy());
+    server.listen(port, address);
+    await Promise.race([once(server, 'listening'), once(server, 'error').then(([error]) => { throw error; })]);
+    servers.push(server);
+    const actual = server.address().port;
+    for (const name of names) {
+      hosts.add(`${name}:${actual}`);
+      if (actual === 80) hosts.add(name);
+    }
+    return `http://${names[0]}:${actual}`;
+  }
 
   function close() {
-    closing ??= new Promise(resolve => {
+    closing ??= Promise.all(servers.map(server => new Promise(resolve => {
       server.close(resolve);
       server.closeAllConnections();
-      sessions.clear();
-    });
+    }))).then(() => { sessions.clear(); });
     return closing;
   }
 
-  return { url, issueToken, rotateToken, close };
+  url = await listen('127.0.0.1', 0, ['127.0.0.1']);
+  if (tailnet) {
+    try {
+      tailnetUrl = await listen(tailnet.address, tailnet.port, [...new Set([...(tailnet.names ?? []), tailnet.address])]);
+    } catch (error) {
+      await close();
+      fail('UI_LISTEN_FAILED', `Cannot serve the console on ${tailnet.address}:${tailnet.port} (${error.code ?? 'error'})`, 503);
+    }
+  }
+
+  return { url, tailnetUrl, issueToken, rotateToken, close };
 }

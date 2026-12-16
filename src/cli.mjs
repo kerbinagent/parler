@@ -6,7 +6,7 @@ import { localRequest, saveBinding, resolveBinding, adminToken } from './local-c
 import { consoleLoginLink, showConsoleLogin } from './console-terminal.mjs';
 
 const valueOptions = new Set([
-  'state', 'session', 'client', 'format', 'label', 'listen', 'port', 'network-mode', 'worker-interval-ms',
+  'state', 'session', 'client', 'format', 'label', 'listen', 'port', 'ui-port', 'network-mode', 'worker-interval-ms',
   'for', 'output', 'native-id', 'workspace', 'title', 'project-label', 'task-summary', 'tag', 'query',
   'client-kind', 'project', 'peer', 'to', 'kind', 'text', 'reply-to', 'conversation-id', 'ttl-seconds',
   'attach', 'json', 'limit', 'wait-seconds', 'message', 'delivery-token', 'inline-ref', 'attachment', 'group', 'member', 'new-owner', 'alias', 'socket',
@@ -16,9 +16,9 @@ const HELP = `Parler: private session messages and attachments
 Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
 
   init [--label NAME --listen PRIVATE_IP --port PORT --network-mode private|tailscale]
-  daemon [--worker-interval-ms N]
+  daemon [--worker-interval-ms N] [--tailscale [--ui-port PORT]]
   info
-  ui [--link] | ui rotate [--link]
+  ui [--tailscale] [--link] | ui rotate [--tailscale] [--link]
   peer export --for NODE_ID --output FILE
   peer import FILE | peer list
   session register --client ${INTEGRATED_CLIENTS.join('|')} --native-id ID
@@ -46,6 +46,8 @@ Usage: parler [--state DIR] [--session ADDRESS|NATIVE_ID] COMMAND
 
 Root options can appear anywhere. Group selectors accept a title, personal alias, or ID.
 The browser sign-in link is displayed on the interactive terminal. Pass ui --link to write it to stdout.
+Start the daemon with --tailscale to also serve the console on this host's Tailscale address
+(port 7744 by default); ui --tailscale then shows that link with a QR code for your phone.
 Exports create files exclusively inside the registered session workspace.
 `;
 
@@ -58,7 +60,7 @@ export function parseArgs(args) {
     if (!argument.startsWith('--')) { positionals.push(argument); continue; }
     const equals = argument.indexOf('=');
     const key = argument.slice(2, equals < 0 ? undefined : equals);
-    if (key === 'help' || key === 'refresh' || key === 'open' || key === 'link') {
+    if (key === 'help' || key === 'refresh' || key === 'open' || key === 'link' || key === 'tailscale') {
       if (equals >= 0) throw new AppError('INVALID_INPUT', `--${key} takes no value`);
       options[key] = true; continue;
     }
@@ -203,29 +205,34 @@ export async function runCli(args = process.argv.slice(2), { stdin = process.std
       case 'daemon': {
         one();
         const { startDaemon } = await import('./daemon.mjs');
-        const daemon = await startDaemon({ stateDir, workerIntervalMs: integer(o['worker-interval-ms'], 'worker interval', { min: 10, max: 3600000 }) });
-        print({ status: 'listening', socket_path: daemon.socketPath, network_address: daemon.networkAddress, network_status: daemon.info.network_status, ui_url: daemon.uiUrl });
+        if (o['ui-port'] !== undefined && !o.tailscale) throw new AppError('INVALID_INPUT', '--ui-port applies only with --tailscale');
+        const tailscaleUi = o.tailscale ? { port: integer(o['ui-port'], 'console port', { min: 1, max: 65535 }) } : undefined;
+        const daemon = await startDaemon({ stateDir, workerIntervalMs: integer(o['worker-interval-ms'], 'worker interval', { min: 10, max: 3600000 }), tailscaleUi });
+        print({ status: 'listening', socket_path: daemon.socketPath, network_address: daemon.networkAddress, network_status: daemon.info.network_status, ui_url: daemon.uiUrl,
+          ...(daemon.uiTailnetUrl && { ui_tailnet_url: daemon.uiTailnetUrl }) });
         let stopping = false;
         const stop = async () => { if (stopping) return; stopping = true; await daemon.close(); };
         process.once('SIGINT', stop); process.once('SIGTERM', stop);
-        if (stdout.isTTY) showConsoleLogin(daemon.uiUrl, daemon.issueUiToken(), stdout);
+        if (stdout.isTTY) showConsoleLogin(daemon.uiUrl, daemon.issueUiToken(), stdout, { tailnetUrl: daemon.uiTailnetUrl });
         return 0;
       }
       case 'info': one(); result = await admin('GET', '/local/info'); break;
       case 'ui': {
         const rotate = subcommand === 'rotate';
-        if (p.length !== (rotate ? 2 : 1)) throw new AppError('INVALID_INPUT', 'Use ui [--link] or ui rotate [--link]');
+        if (p.length !== (rotate ? 2 : 1)) throw new AppError('INVALID_INPUT', 'Use ui [--tailscale] [--link] or ui rotate [--tailscale] [--link]');
         if (rotate || o.link || stdout.isTTY) {
           const route = rotate ? '/local/ui/token/rotate' : '/local/ui/token';
-          const { url, token } = await admin('POST', route, {});
+          const { url, tailnet_url: tailnetUrl, token } = await admin('POST', route, {});
+          if (o.tailscale && !tailnetUrl) throw new AppError('NOT_SERVING', 'The daemon is not serving the console on Tailscale; restart it with parler daemon --tailscale');
           if (o.link) {
-            stdout.write(`${consoleLoginLink(url, token)}\n`);
+            stdout.write(`${consoleLoginLink(o.tailscale ? tailnetUrl : url, token)}\n`);
             return 0;
           }
-          if (showConsoleLogin(url, token, stdout)) return 0;
-          result = { ui_url: url };
+          if (showConsoleLogin(o.tailscale ? undefined : url, token, stdout, { tailnetUrl: o.tailscale ? tailnetUrl : undefined })) return 0;
+          result = { ui_url: url, ...(tailnetUrl && { ui_tailnet_url: tailnetUrl }) };
         } else {
-          result = { ui_url: (await admin('GET', '/local/info')).ui_url };
+          const info = await admin('GET', '/local/info');
+          result = { ui_url: info.ui_url, ...(info.ui_tailnet_url && { ui_tailnet_url: info.ui_tailnet_url }) };
         }
         break;
       }

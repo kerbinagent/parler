@@ -219,6 +219,12 @@ export function validateAdmissionTime(envelope, now, maxTtlSeconds = DEFAULTS.ma
 // Default endpoints are literal LAN/private IPs. Tailnet addresses require
 // explicit opt-in because application checks cannot prevent DERP fallback.
 // Private mode also needs OS/network enforcement of approved routing.
+// Tailscale assigns IPv4 addresses from the CGNAT range 100.64.0.0/10.
+export function tailnetIPv4(host) {
+  if (typeof host !== 'string' || isIP(host) !== 4) return false;
+  const [first, second] = host.split('.').map(Number);
+  return first === 100 && second >= 64 && second <= 127;
+}
 export function privateHost(host, { allowTailnet = false } = {}) {
   if (typeof host !== 'string') return false;
   let value = host.replace(/^\[|\]$/g, '').toLowerCase();

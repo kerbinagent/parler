@@ -201,3 +201,56 @@ test('ui writes a credential to stdout only with --link and rotation uses the lo
     'GET /local/info', 'POST /local/ui/token', 'POST /local/ui/token/rotate', 'POST /local/ui/token/rotate',
   ]);
 });
+
+function raw(port, { host, method = 'GET', path = '/', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({ host: '127.0.0.1', port, method, path, headers: { host, ...headers } }, response => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('end', () => resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    request.on('error', reject);
+    request.end(body);
+  });
+}
+
+test('a tailnet listener accepts only its own names and same-origin writes, sharing sign-in with loopback', async t => {
+  const app = await consoleFixture(t, { tailnet: { address: '127.0.0.1', port: 0, names: ['desk.example.ts.net', 'desk'] } });
+  const port = Number(new URL(app.tailnetUrl).port);
+  assert.equal(app.tailnetUrl, `http://desk.example.ts.net:${port}`);
+  const loopbackPort = Number(new URL(app.url).port);
+  assert.notEqual(port, loopbackPort);
+  for (const host of [`desk.example.ts.net:${port}`, `desk:${port}`, `127.0.0.1:${port}`]) {
+    assert.equal((await raw(port, { host })).status, 200, host);
+  }
+  for (const host of [`evil.example:${port}`, `desk.example.ts.net:${loopbackPort}`, 'desk.example.ts.net']) {
+    assert.equal((await raw(port, { host })).status, 403, host);
+  }
+  // The loopback listener does not answer to tailnet names.
+  assert.equal((await raw(loopbackPort, { host: `desk.example.ts.net:${loopbackPort}` })).status, 403);
+  const host = `desk:${port}`;
+  const post = origin => raw(port, {
+    host, method: 'POST', path: '/api/login',
+    headers: { 'content-type': 'application/json', origin }, body: JSON.stringify({ token: app.issueToken() }),
+  });
+  assert.equal((await post(`http://desk.example.ts.net:${port}`)).status, 403);
+  assert.equal((await post(app.url)).status, 403);
+  const signedIn = await post(`http://${host}`);
+  assert.equal(signedIn.status, 200);
+  const { session } = JSON.parse(signedIn.body);
+  assert.equal((await raw(port, { host, path: '/api/overview', headers: { authorization: `Bearer ${session}` } })).status, 200);
+  assert.equal((await getOverview(app, session)).status, 200);
+  app.rotateToken();
+  assert.equal((await raw(port, { host, path: '/api/overview', headers: { authorization: `Bearer ${session}` } })).status, 401);
+});
+
+test('a tailnet listener that cannot bind stops the console from starting', async t => {
+  const blocker = http.createServer();
+  blocker.listen(0, '127.0.0.1');
+  await once(blocker, 'listening');
+  t.after(() => blocker.close());
+  await assert.rejects(startWebConsole({
+    overview: () => ({}), conversation: () => ({}),
+    tailnet: { address: '127.0.0.1', port: blocker.address().port, names: [] },
+  }), { code: 'UI_LISTEN_FAILED' });
+});

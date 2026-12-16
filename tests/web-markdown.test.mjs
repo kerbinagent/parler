@@ -22,9 +22,9 @@ class Element {
   get firstElementChild() { return this.children.find(child => child instanceof Element); }
 }
 
-async function renderer() {
+async function renderer(exported = 'renderMarkdown') {
   const source = await readFile(new URL('../web/app.js', import.meta.url), 'utf8');
-  return runInNewContext(source + '\nrenderMarkdown', {
+  return runInNewContext(source + '\n' + exported, {
     document: {
       getElementById: () => new Element('div'),
       createElement: tag => new Element(tag),
@@ -128,4 +128,18 @@ test('plain prose and unmatched Markdown delimiters remain readable', async () =
   assert.equal(text(elements(body, 'p')[0]), 'Keep snake_case_literals\nand *escaped* symbols.');
   assert.equal(text(elements(body, 'p')[1]), '*word '.repeat(8000));
   assert.equal(elements(body, 'em').length, 0);
+});
+
+test('without a secure context, the console hashes files and makes IDs in plain JavaScript', async () => {
+  // The sandbox has no crypto global, like a phone opening the console over plain HTTP on a tailnet.
+  const { sha256Bytes, uuid } = await renderer('({ sha256Bytes, uuid })');
+  const { createHash, randomBytes } = await import('node:crypto');
+  for (const length of [0, 1, 55, 56, 63, 64, 65, 119, 120, 1000, 100003]) {
+    const bytes = randomBytes(length);
+    assert.equal(sha256Bytes(new Uint8Array(bytes)), createHash('sha256').update(bytes).digest('hex'), `length ${length}`);
+  }
+  assert.equal(sha256Bytes(new TextEncoder().encode('abc')), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  const ids = new Set(Array.from({ length: 50 }, () => uuid()));
+  assert.equal(ids.size, 50);
+  for (const id of ids) assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 });
