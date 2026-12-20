@@ -532,6 +532,33 @@ test('a group recipient without a pairing is rejected independently', async t =>
   assert.equal(status.deliveries.find(delivery => delivery.to === recipient.address).status, 'persisted_remote');
 });
 
+test('a retired session in a group roster is reported closed, locally and across hosts', { timeout: 20_000 }, async t => {
+  const [a, b] = await fixture(t);
+  await pair(a, b);
+  const sender = await register(a, 'codex', 'Sender');
+  const nearby = await register(a, 'claude-code', 'Retired here');
+  const faraway = await register(b, 'claude-code', 'Retired there');
+  const live = await register(b, 'codex', 'Still here');
+  await cli(a, ['--session', sender.address, 'sessions', '--refresh']);
+  const group = await ok(a, 'POST', '/local/groups', { title: 'Retired members', members: [nearby.address, faraway.address, live.address] }, sender.token);
+  await waitFor(async () => {
+    const { groups } = await ok(b, 'GET', '/local/groups', undefined, live.token);
+    return groups.some(room => room.id === group.id && room.membership === 'joined');
+  }, 'invited group registration');
+  // Directory pressure retires idle sessions; their IDs never come back.
+  a.daemon.store.db.prepare('DELETE FROM sessions WHERE id=?').run(nearby.session_id);
+  b.daemon.store.db.prepare('DELETE FROM sessions WHERE id=?').run(faraway.session_id);
+  const sent = await ok(a, 'POST', '/local/messages', { group_id: group.id, kind: 'message', body: { text: 'Still talking' } }, sender.token);
+  const status = await waitFor(async () => {
+    const current = await ok(a, 'GET', `/local/messages/${sent.id}`, undefined, sender.token);
+    return current.deliveries.every(delivery => !['queued', 'retry'].includes(delivery.status)) && current;
+  }, 'per-member delivery status');
+  const delivery = to => status.deliveries.find(entry => entry.to === to);
+  assert.deepEqual([delivery(nearby.address).status, delivery(nearby.address).error.code], ['rejected', 'SESSION_CLOSED']);
+  assert.deepEqual([delivery(faraway.address).status, delivery(faraway.address).error.code], ['rejected', 'SESSION_CLOSED']);
+  assert.equal(delivery(live.address).status, 'persisted_remote');
+});
+
 test('failed group uploads and invalid rosters create neither a group nor inbox mail', async t => {
   const [a, b] = await fixture(t);
   const { aToB } = await pair(a, b);

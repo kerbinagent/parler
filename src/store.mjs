@@ -134,6 +134,12 @@ export class Store {
     if (Buffer.byteLength(json(this.advertisedRecord(this.publicRecord(record)))) > this.limits.sessionRecordBytes) fail('LIMIT_EXCEEDED', 'Session record exceeds metadata limit', 413);
   }
   saveSession(record) { this.checkRecord(record); this.db.prepare('UPDATE sessions SET record=? WHERE id=?').run(json(record), record.session_id); }
+  // A session that never existed or was retired; retired IDs are never reused.
+  findSession(id) {
+    identifier(id, 'session id');
+    const row = this.db.prepare('SELECT record FROM sessions WHERE id=?').get(id);
+    return row ? parse(row.record) : undefined;
+  }
   getSession(id) {
     identifier(id, 'session id');
     const row = this.db.prepare('SELECT record FROM sessions WHERE id=?').get(id);

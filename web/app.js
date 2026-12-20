@@ -248,7 +248,7 @@ function removalError(error) {
 
 function openRemoval(chat, member, returnFocus) {
   closeDialog();
-  const session = state.sessions.get(member);
+  const session = memberSession(chat, member);
   const name = nameFor(member, chat);
   const warning = removalWarning(session, name);
   const owner = member === chat.owner;
@@ -273,10 +273,10 @@ function openRemoval(chat, member, returnFocus) {
   if (picker) {
     picker.append(node('legend', '', 'New owner'));
     const candidates = (chat.members ?? []).filter(entry => entry !== member);
-    const eligible = candidates.filter(entry => state.sessions.get(entry)?.presence !== 'closed');
+    const eligible = candidates.filter(entry => memberSession(chat, entry)?.presence !== 'closed');
     if (!candidates.length) picker.append(node('p', 'owner-empty', 'There\u2019s no one else in this group to take over.'));
     for (const candidate of candidates) {
-      const candidateSession = state.sessions.get(candidate);
+      const candidateSession = memberSession(chat, candidate);
       const candidateName = nameFor(candidate, chat);
       const closed = candidateSession?.presence === 'closed';
       const option = node('label', 'owner-option');
@@ -290,8 +290,7 @@ function openRemoval(chat, member, returnFocus) {
         newOwner = candidate;
       }
       const copy = node('span', 'owner-copy');
-      copy.append(node('span', 'owner-name', candidateName), node('span', 'owner-detail', candidateSession
-        ? presenceDisplay(candidateSession).toLocaleLowerCase() + ' \u00b7 ' + clientDisplay(candidateSession) : 'session'));
+      copy.append(node('span', 'owner-name', candidateName), node('span', 'owner-detail', memberDetail(candidateSession)));
       option.append(input, avatar(candidateName, { identity: candidate, size: 'small', presence: candidateSession?.presence }), copy);
       picker.append(option);
     }
@@ -507,7 +506,21 @@ async function refresh(initial = false) {
 
 function nameFor(address, chat) {
   const alias = chat?.aliases && Object.hasOwn(chat.aliases, address) ? chat.aliases[address] : '';
-  return alias || state.sessions.get(address)?.title || address || 'Session';
+  const ended = chat?.ended_members?.includes(address) ? 'Ended session ' + address.split('/').at(-1).slice(0, 8) : '';
+  return alias || state.sessions.get(address)?.title || ended || address || 'Session';
+}
+
+// A member whose session no longer exists on this host, such as one retired
+// when the session directory filled, is closed for good.
+function memberSession(chat, member) {
+  const session = state.sessions.get(member);
+  if (session || !chat?.ended_members?.includes(member)) return session;
+  return { address: member, presence: 'closed', ended: true };
+}
+
+function memberDetail(session) {
+  if (session?.ended) return 'session ended';
+  return session ? presenceDisplay(session).toLocaleLowerCase() + ' \u00b7 ' + clientDisplay(session) : 'session';
 }
 
 function authorKind(message) {
@@ -816,10 +829,9 @@ function updateDetails(chat) {
 
   const operator = state.overview?.operator?.address;
   const members = (chat.members ?? []).map(member => {
-    const session = state.sessions.get(member);
+    const session = memberSession(chat, member);
     return { member, name: nameFor(member, chat), presence: session?.presence, accent: presenceAccent(session),
-      detail: (member === chat.owner ? 'owner · ' : '')
-        + (session ? presenceDisplay(session).toLocaleLowerCase() + ' · ' + clientDisplay(session) : 'session'),
+      detail: (member === chat.owner ? 'owner · ' : '') + memberDetail(session),
       removable: Boolean(chat.can_remove && member !== operator) };
   });
   const title = displayChatTitle(chat);
@@ -1760,7 +1772,7 @@ function renderHistory(thread, { follow = false } = {}) {
   const operator = state.overview.operator?.address;
   const members = chat?.members ?? [];
   const viewingAsParticipant = Boolean(operator && (members.includes(operator) || chat?.operator_joined));
-  const signature = JSON.stringify([thread.id, chat?.membership, viewingAsParticipant, thread.ready, thread.next, thread.error, thread.loadingEarlier,
+  const signature = JSON.stringify([thread.id, chat?.membership, viewingAsParticipant, thread.ready, thread.next, thread.error, thread.loadingEarlier, thread.missing,
     thread.messages.map(message => [messageKey(message), message.status, nameFor(message.from, chat), authorKind(message)])]);
   if (signature === thread.rendered) {
     latestButton();
@@ -1810,6 +1822,7 @@ function renderHistory(thread, { follow = false } = {}) {
     previousDay = day;
     previousAuthor = message.from;
   }
+  if (thread.missing) fragment.append(node('p', 'history-notice', thread.missing));
   historyContent.replaceChildren(fragment);
   if (follow) historyPanel.scrollTop = historyPanel.scrollHeight;
   else restoreAnchor(anchor);
@@ -1824,15 +1837,23 @@ function conversationPath(id, before) {
 
 function checkedPage(response) {
   if (!Array.isArray(response?.messages)) throw new Error('Invalid conversation');
-  return { messages: response.messages, next: typeof response.next_cursor === 'string' ? response.next_cursor : null };
+  const missing = Array.isArray(response.unavailable_hosts) ? response.unavailable_hosts.filter(host => typeof host === 'string') : [];
+  return { messages: response.messages, next: typeof response.next_cursor === 'string' ? response.next_cursor : null, missing };
+}
+
+function missingNotice(hosts) {
+  if (!hosts.length) return '';
+  const names = hosts.length === 1 ? hosts[0] : hosts.slice(0, -1).join(', ') + ' and ' + hosts.at(-1);
+  return 'Some messages may be missing. Couldn\u2019t load the copies held by ' + names + '.';
 }
 
 async function loadLatest(thread) {
   if (thread.draft || thread.loading) return;
   thread.loading = true;
   try {
-    const { messages, next } = checkedPage(await request(conversationPath(thread.id)));
+    const { messages, next, missing } = checkedPage(await request(conversationPath(thread.id)));
     if (thread !== state.thread) return;
+    thread.missing = missingNotice(missing);
     const follow = thread.followNext || !thread.ready || nearLatest();
     thread.followNext = false;
     const previous = new Set(thread.latest.map(messageKey));

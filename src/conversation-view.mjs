@@ -10,7 +10,7 @@ const DIRECTORY_REFRESH_MS = 3000;
 const DIRECTORY_CACHE_MS = 120000;
 const PEER_TIMEOUT_MS = 2500;
 const MAX_SIMULTANEOUS_DIRECTORIES = 8;
-const DIRECTORY_BYTES = MAX_SESSION_GROUPS * (MAX_GROUP_RECORD_BYTES + 2048) + 1024;
+const DIRECTORY_BYTES = MAX_SESSION_GROUPS * (MAX_GROUP_RECORD_BYTES + 4096) + 1024;
 const HISTORY_BYTES = PAGE_SIZE * (LIMITS.envelopeBytes + 1024) + 1024;
 const ROOM_ID = /^[a-f0-9]{64}$/;
 const MESSAGE_KINDS = new Set(['message', 'request', 'progress', 'result', 'error']);
@@ -157,13 +157,26 @@ export function createConversationView({
       .filter(room => room.version === 1 && address(room.owner).nodeId === store.nodeId);
   }
 
-  function peerOverview() {
+  // Rooms whose copies this host serves to a paired console: rooms it hosts,
+  // and rooms hosted by the requesting peer where local members hold copies.
+  // A host whose own members are gone can still show its rooms' history.
+  function servesRoom(id, requester) {
+    return hostedRooms().some(room => room.id === id) || (requester !== undefined && memberRooms(requester).some(room => room.id === id));
+  }
+
+  function memberRooms(requester) {
+    return groups.hostRooms().filter(room => room.version === 1 && address(room.owner).nodeId === requester && requester !== store.nodeId);
+  }
+
+  function peerOverview(requester) {
     const rooms = new Map(hostedRooms().map(input => {
       const room = groupRoster(input);
       return [room.id, { ...room, last_message: null, message_count: 0 }];
     }));
+    const copies = new Map(memberRooms(requester).slice(0, MAX_SESSION_GROUPS).map(room => [room.id, { id: room.id, last_message: null, message_count: 0 }]));
+    const counted = id => rooms.get(id) ?? copies.get(id);
     for (const row of store.history.rooms()) {
-      const room = row.group_id && rooms.get(row.group_id);
+      const room = row.group_id && counted(row.group_id);
       if (!room) continue;
       room.message_count += row.message_count;
       if (!room.last_message || row.last_at > Date.parse(room.last_message.created_at)) {
@@ -172,7 +185,7 @@ export function createConversationView({
     }
     const seen = new Set();
     for (const row of groupPreviews.iterate()) {
-      const room = rooms.get(row.group_id);
+      const room = counted(row.group_id);
       if (!room) continue;
       const key = JSON.stringify([row.group_id, row.sender, row.logical_id]);
       if (seen.has(key)) continue;
@@ -182,7 +195,8 @@ export function createConversationView({
         room.last_message = messagePreview(row.preview ?? '', row.sender, new Date(row.created_at).toISOString());
       }
     }
-    return { node_id: store.nodeId, groups: [...rooms.values()] };
+    const memberCopies = [...copies.values()].filter(room => room.message_count > 0);
+    return { node_id: store.nodeId, groups: [...rooms.values()], ...(memberCopies.length && { member_rooms: memberCopies }) };
   }
 
   function validateDirectory(peer, value) {
@@ -199,6 +213,21 @@ export function createConversationView({
       rooms.set(room.id, { room, last_message: validatePreview(entry.last_message), message_count: entry.message_count });
     }
     return rooms;
+  }
+
+  // Previews of this host's rooms from a member host's copies. Older peers send none.
+  function validateMemberRooms(value) {
+    const result = new Map();
+    if (!Array.isArray(value?.member_rooms)) return result;
+    const hosted = new Set(hostedRooms().map(room => room.id));
+    for (const entry of value.member_rooms.slice(0, MAX_SESSION_GROUPS)) {
+      try {
+        if (!ROOM_ID.test(entry?.id) || !hosted.has(entry.id) || result.has(entry.id)
+            || !Number.isSafeInteger(entry.message_count) || entry.message_count < 0) continue;
+        result.set(entry.id, { last_message: validatePreview(entry.last_message), message_count: entry.message_count });
+      } catch { /* Skip an invalid preview; the room's own history still loads. */ }
+    }
+    return result;
   }
 
   function authorizedDirectoryPeers() {
@@ -224,6 +253,7 @@ export function createConversationView({
       const entry = {
         endpoint: peer.endpoint, certificate: peer.certificate, token: peer.token, incomingToken: peer.incoming_token,
         retryAt: now + DIRECTORY_REFRESH_MS, updatedAt: previous?.updatedAt ?? 0, rooms: previous?.rooms ?? new Map(),
+        memberRooms: previous?.memberRooms ?? new Map(),
       };
       directories.set(peer.node_id, entry);
       try {
@@ -231,9 +261,10 @@ export function createConversationView({
           path: '/v0/console/groups', nodeId: store.nodeId, timeoutMs: PEER_TIMEOUT_MS, maxResponseBytes: DIRECTORY_BYTES,
         });
         entry.rooms = validateDirectory(peer, value);
+        entry.memberRooms = validateMemberRooms(value);
         entry.updatedAt = store.now();
       } catch (error) {
-        if ([401, 403, 404].includes(error.status)) entry.rooms = new Map();
+        if ([401, 403, 404].includes(error.status)) { entry.rooms = new Map(); entry.memberRooms = new Map(); }
         entry.retryAt = store.now() + 15000;
       }
     })).finally(() => { refreshing = undefined; });
@@ -249,6 +280,27 @@ export function createConversationView({
       for (const [id, room] of directory.rooms) rooms.set(id, room);
     }
     return rooms;
+  }
+
+  function memberCopies() {
+    authorizedDirectoryPeers();
+    const now = store.now();
+    const result = [];
+    for (const directory of directories.values()) {
+      if (now - directory.updatedAt > DIRECTORY_CACHE_MS) continue;
+      for (const [id, copies] of directory.memberRooms) result.push({ id, ...copies });
+    }
+    return result;
+  }
+
+  // Members on this host whose session no longer exists, such as one retired
+  // when the session directory filled. They can't receive the room's messages.
+  const sessionExists = store.db.prepare('SELECT 1 FROM sessions WHERE id=?');
+  function endedMembers(room) {
+    return room.members.filter(member => {
+      const { nodeId, sessionId } = address(member);
+      return nodeId === store.nodeId && !sessionExists.get(sessionId);
+    });
   }
 
   async function overview(operator) {
@@ -278,6 +330,7 @@ export function createConversationView({
         can_join: Boolean(operator && room.version === 1 && groups.canJoin?.(room, operator)),
         ...(room.version === 1 && { owner: groupAdmin(room) }),
         can_remove: Boolean(operator && groups.canRemove?.(room, operator)),
+        ...(room.version === 1 && { ended_members: endedMembers(room) }),
         last_message: null, updated_at: null, message_count: 0,
       });
     }
@@ -325,6 +378,12 @@ export function createConversationView({
       chat.message_count = Math.max(chat.message_count, message_count);
       updatePreview(chat, last_message);
     }
+    for (const { id, last_message, message_count } of memberCopies()) {
+      const chat = chats.get(groupConversationId(id));
+      if (!chat) continue;
+      chat.message_count = Math.max(chat.message_count, message_count);
+      updatePreview(chat, last_message);
+    }
     const conversations = [...chats.values()].sort((a, b) =>
       (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0) || a.title.localeCompare(b.title));
     return {
@@ -362,8 +421,8 @@ export function createConversationView({
     return storedPage(groupConversationId(id), groupHistory.iterate(id), before);
   }
 
-  function peerConversation(id, before) {
-    if (!ROOM_ID.test(id) || !hostedRooms().some(room => room.id === id)) fail('NOT_FOUND', 'Conversation not found', 404);
+  function peerConversation(id, before, requester) {
+    if (!ROOM_ID.test(id) || !servesRoom(id, requester)) fail('NOT_FOUND', 'Conversation not found', 404);
     const page = localGroupPage(id, pageCursor(before));
     return { node_id: store.nodeId, group_id: id, ...formatPage(page.entries, page.hasOlder) };
   }
@@ -429,16 +488,29 @@ export function createConversationView({
       await refreshDirectories();
       room = roomsById().get(roomId) ?? remoteRooms().get(roomId)?.room;
     }
-    const peer = room?.version === 1 ? authorizedDirectoryPeers().get(address(room.owner).nodeId) : undefined;
-    const remote = peer ? await remoteGroupPage(peer, roomId, before, boundary) : undefined;
+    // A room hosted elsewhere is read from its authority. A room hosted here is
+    // also read from member hosts, which hold copies of posts between their own
+    // sessions when no local member received them.
+    const peers = authorizedDirectoryPeers();
+    const sources = new Map();
+    if (room?.version === 1) {
+      const authority = address(room.owner).nodeId;
+      const nodes = authority === store.nodeId ? room.members.map(member => address(member).nodeId) : [authority];
+      for (const node of nodes) if (node !== store.nodeId && peers.has(node)) sources.set(node, peers.get(node));
+    }
+    const pages = await Promise.all([...sources.values()].map(async peer => ({ peer, page: await remoteGroupPage(peer, roomId, before, boundary) })));
     const local = localGroupPage(roomId, boundary);
     if (!room && !local.entries.length && before === undefined) fail('NOT_FOUND', 'Conversation not found', 404);
     const combined = new Map();
-    for (const entry of [...(remote?.entries ?? []), ...local.entries]) {
+    for (const entry of [...pages.flatMap(({ page }) => page?.entries ?? []), ...local.entries]) {
       combined.set(JSON.stringify([entry.message.from, entry.message.id]), entry);
     }
     const entries = [...combined.values()].sort((a, b) => compareKeys(b.key, a.key));
-    return formatPage(entries, entries.length > PAGE_SIZE || local.hasOlder || remote?.hasOlder);
+    const unavailable = pages.filter(({ page }) => !page).map(({ peer }) => peerLabel(peer.node_id) ?? peer.node_id);
+    return {
+      ...formatPage(entries, entries.length > PAGE_SIZE || local.hasOlder || pages.some(({ page }) => page?.hasOlder)),
+      ...(unavailable.length && { unavailable_hosts: unavailable.sort() }),
+    };
   }
 
   return { overview, conversation, managedRoom, peerOverview, peerConversation };

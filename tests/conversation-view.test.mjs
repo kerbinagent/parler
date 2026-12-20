@@ -44,18 +44,19 @@ function fixture(t, nodeId, options = {}) {
     return envelope;
   }
   const delivered = envelope => store.putMessage({ direction: 'inbox', envelope });
-  return { store, view, session, room, send, delivered, known, advance: ms => { now += ms; } };
+  return { store, view, session, room, send, delivered, known, hosted, advance: ms => { now += ms; } };
 }
 
-function peerRequests(host) {
-  return async (_peer, { path, maxResponseBytes, timeoutMs }) => {
+function peerRequests(host, requester) {
+  return async (_peer, { path, maxResponseBytes, timeoutMs, nodeId }) => {
+    requester ??= nodeId;
     const target = new URL(path, 'https://127.0.0.1');
     assert.ok(timeoutMs > 0 && timeoutMs <= 3000);
     assert.ok(maxResponseBytes > 0 && maxResponseBytes < 4000000);
-    if (target.pathname === '/v0/console/groups') return host.view.peerOverview();
+    if (target.pathname === '/v0/console/groups') return host.view.peerOverview(requester);
     const roomId = /^\/v0\/console\/groups\/([a-f0-9]{64})$/.exec(target.pathname)?.[1];
     assert.ok(roomId, 'Only authority group endpoints are called');
-    return host.view.peerConversation(roomId, target.searchParams.get('before') ?? undefined);
+    return host.view.peerConversation(roomId, target.searchParams.get('before') ?? undefined, requester);
   };
 }
 
@@ -96,7 +97,8 @@ test('the paired console sees authoritative private/open rooms with no local mem
   console.advance(3001);
   assert.ok((await console.view.overview()).conversations.some(chat => chat.id === privateChat.id));
   console.known.push({ ...openRoom, membership: 'discoverable' });
-  assert.deepEqual(await console.view.conversation(groupConversationId(openRoom.id)), { messages: [] });
+  // The console says which host's copies it couldn't load.
+  assert.deepEqual(await console.view.conversation(groupConversationId(openRoom.id)), { messages: [], unavailable_hosts: ['a'] });
   permitted.length = 0;
   assert.ok(!(await console.view.overview()).conversations.some(chat => chat.id === privateChat.id));
 });
@@ -218,4 +220,62 @@ test('a group message shows its best delivery, so a closed member does not mark 
   host.store.maintenance();
   assert.equal(host.store.stats().messages, 0);
   assert.deepEqual(await statuses(), { mixed: 'acknowledged', pending: 'expired', lost: 'rejected' });
+});
+
+test('a host whose own member was retired still shows the posts its member hosts hold', async t => {
+  // A room hosted on "w" whose only local member was retired when the session
+  // directory filled; its members on "m" kept posting, so "w" holds no copies.
+  const member = fixture(t, 'm');
+  const first = member.session('Jacob A');
+  const second = member.session('Jacob B');
+  const outsider = member.session('Elsewhere');
+  let reachable = true;
+  const host = fixture(t, 'w', {
+    peerLabel: id => id === 'm' ? 'Mac mini' : undefined,
+    consolePeers: () => [{ node_id: 'm', endpoint: 'https://127.0.0.1:7813' }],
+    requestPeer: (...args) => {
+      if (!reachable) throw new AppError('PEER_UNAVAILABLE', 'Peer unavailable', 503, true);
+      return peerRequests(member, 'w')(...args);
+    },
+  });
+  const retired = host.session('Jacob on WSL');
+  const operator = host.session('Harry', 'human');
+  const room = { version: 1, owner: retired.address, nonce: randomUUID(), revision: 6, title: 'Plane Jacobian',
+    members: [retired.address, first.address, second.address].sort(), open: true, aliases: {} };
+  room.id = managedGroupId(room);
+  host.hosted.push(room);
+  member.known.push({ ...room, membership: 'joined' });
+  host.send(retired.address, first.address, 'Earlier post from WSL', { group: room, logicalId: 'wsl-1', timestamp: TIME });
+  host.store.db.prepare('DELETE FROM sessions WHERE id=?').run(retired.session_id);
+  for (let i = 1; i <= 3; i++) {
+    member.send(first.address, second.address, `Mac post ${i}`, { group: room, logicalId: `mac-${i}`, timestamp: TIME + i * 1000 });
+  }
+  // A room the member host shares with another authority is not served to "w".
+  const other = { version: 1, owner: outsider.address, nonce: randomUUID(), revision: 1, title: 'Not yours',
+    members: [outsider.address, first.address].sort(), open: false, aliases: {} };
+  other.id = managedGroupId(other);
+  member.hosted.push(other);
+  member.send(outsider.address, first.address, 'Private elsewhere', { group: other, logicalId: 'other-1' });
+
+  const overview = await host.view.overview(operator);
+  const chat = overview.conversations.find(entry => entry.group_id === room.id);
+  assert.deepEqual(chat.ended_members, [retired.address]);
+  assert.equal(chat.last_message.text, 'Mac post 3');
+  assert.equal(chat.message_count, 3);
+  const { messages, unavailable_hosts } = await host.view.conversation(chat.id);
+  assert.deepEqual(messages.map(message => message.body.text), ['Earlier post from WSL', 'Mac post 1', 'Mac post 2', 'Mac post 3']);
+  assert.equal(unavailable_hosts, undefined);
+
+  // Copies are served only to the room's authority, and only for its rooms.
+  assert.equal(member.view.peerConversation(room.id, undefined, 'w').messages.length, 3);
+  assert.throws(() => member.view.peerConversation(room.id, undefined, 'x'), { code: 'NOT_FOUND' });
+  assert.throws(() => member.view.peerConversation(room.id), { code: 'NOT_FOUND' });
+  assert.deepEqual(member.view.peerOverview('w').member_rooms.map(entry => entry.id), [room.id]);
+  assert.equal(member.view.peerOverview('x').member_rooms, undefined);
+
+  // When the member host can't be reached, the console says whose copies are missing.
+  reachable = false;
+  const offline = await host.view.conversation(chat.id);
+  assert.deepEqual(offline.messages.map(message => message.body.text), ['Earlier post from WSL']);
+  assert.deepEqual(offline.unavailable_hosts, ['Mac mini']);
 });

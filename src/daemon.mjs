@@ -190,7 +190,7 @@ export async function startDaemon({
     const sender = address(envelope.from), recipient = address(envelope.to);
     if (sender.nodeId !== peer.node_id || recipient.nodeId !== config.node_id) fail('FORBIDDEN', 'Peer does not own sender or destination is not local', 403);
     if (!permit(peer.allowed_sources, sender.sessionId) || !permit(peer.allowed_destinations, recipient.sessionId)) fail('FORBIDDEN', 'Peer may not address this session', 403);
-    const session = store.getSession(recipient.sessionId);
+    const session = store.findSession(recipient.sessionId);
     if (!session || session.presence === 'closed' || session.closed) fail('SESSION_CLOSED', 'Destination session is unavailable or closed', 410);
     if (session.visible_peers && !permit(session.visible_peers, peer.node_id)) fail('FORBIDDEN', 'Destination is not enrolled for this peer', 403);
     return session;
@@ -225,6 +225,8 @@ export async function startDaemon({
         validateEnvelope(envelope, config.limits);
         const sender = address(envelope.from), destination = address(envelope.to);
         if (sender.nodeId !== remotePeer.node_id || destination.nodeId !== config.node_id || !permit(remotePeer.allowed_sources, sender.sessionId) || !permit(remotePeer.allowed_destinations, destination.sessionId)) fail('FORBIDDEN', 'Peer does not own the allowed source or destination', 403);
+        // A retired session holds no mail, so there is no earlier receipt to return.
+        if (!store.findSession(destination.sessionId)) fail('SESSION_CLOSED', 'Destination session is unavailable or closed', 410);
         const duplicate = store.checkDuplicate('inbox', envelope);
         if (duplicate) throw new DuplicateReceipt(duplicate);
         const owner = authorizeDestination(remotePeer, envelope);
@@ -315,7 +317,7 @@ export async function startDaemon({
           const peer = peerMap.get(recipient.nodeId);
           if (!peer || !peer.token || !peer.endpoint) fail('PEER_NOT_PAIRED', 'Destination host is not paired', 403);
         } else {
-          const target = store.getSession(recipient.sessionId);
+          const target = store.findSession(recipient.sessionId);
           if (!target || target.presence === 'closed' || target.closed) fail('SESSION_CLOSED', 'Destination session is closed', 410);
         }
         if (input.reply_to) {
@@ -691,8 +693,8 @@ export async function startDaemon({
       }
       if (method === 'GET' && (route === '/v0/console/groups' || route.startsWith('/v0/console/groups/'))) {
         if (!permitsConsoleHistory(peer)) fail('FORBIDDEN', 'Group history requires an unrestricted two-way pairing', 403);
-        if (route === '/v0/console/groups') json(response, 200, view.peerOverview());
-        else json(response, 200, view.peerConversation(consoleGroupId(route.slice('/v0/console/groups/'.length)), url.searchParams.get('before') ?? undefined));
+        if (route === '/v0/console/groups') json(response, 200, view.peerOverview(peer.node_id));
+        else json(response, 200, view.peerConversation(consoleGroupId(route.slice('/v0/console/groups/'.length)), url.searchParams.get('before') ?? undefined, peer.node_id));
         return;
       }
       const groupRoute = /^\/v0\/groups\/([A-Za-z0-9_-]+)(?:\/([a-z]+))?$/.exec(route);
@@ -736,7 +738,7 @@ export async function startDaemon({
       if (destination.nodeId === config.node_id) {
         if (envelope.status === 'persisted_remote') receipt = store.getReceipt(config.node_id, envelope.id);
         else {
-          const target = store.getSession(destination.sessionId);
+          const target = store.findSession(destination.sessionId);
           if (!target || target.presence === 'closed' || target.closed) fail('SESSION_CLOSED', 'Destination session is closed', 410);
           const attachments = (envelope.attachments ?? []).map(item => store.attachment(sender.sessionId, envelope.id, item.id));
           receipt = putMessage({ direction: 'inbox', envelope: stripWorkerFields(envelope), stagedAttachments: attachments });
