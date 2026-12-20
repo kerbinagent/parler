@@ -386,8 +386,14 @@ export function createConversationView({
     }
     const conversations = [...chats.values()].sort((a, b) =>
       (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0) || a.title.localeCompare(b.title));
+    // The directory is unlimited, so the console lists local sessions active
+    // within the retention window or taking part in a chat it shows.
+    const referenced = new Set(conversations.flatMap(chat => [...chat.members, chat.last_message?.from]));
+    const activeSince = store.now() - store.timing.retentionSeconds * 1000;
+    const listed = sessions.filter(session => !session.address.startsWith(store.nodeId + '/')
+      || referenced.has(session.address) || !(Date.parse(session.last_seen_at) < activeSince));
     return {
-      node_id: store.nodeId, label, sessions, conversations,
+      node_id: store.nodeId, label, sessions: listed, conversations,
       ...(operator && { operator: { address: operator.address, title: operator.title, client_kind: 'human' } }),
     };
   }

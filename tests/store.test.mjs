@@ -56,23 +56,37 @@ test('sessions persist stable native bindings, tokens, safe advertisements and r
   assert.equal(statSync(join(ctx.stateDir, 'store.sqlite')).mode & 0o777, 0o600);
 });
 
-test('directory capacity reclaims only closed sessions without retained mail or reservations', t => {
-  const ctx = setup(t, { limits: { snapshotSessions: 2 }, timing: { retentionSeconds: 1 } });
-  const active = session(ctx.store, 'active'), closed = session(ctx.store, 'closed');
-  const message = inbox(ctx, closed);
+test('the session directory has no limit; discovery advertises the most recently active sessions', t => {
+  const ctx = setup(t, { limits: { snapshotSessions: 3 }, timing: { retentionSeconds: 1 } });
+  const oldest = session(ctx.store, 'oldest');
+  ctx.advance(1000);
+  const closed = session(ctx.store, 'closed');
   ctx.store.closeSession(closed.session_id);
-  assert.throws(() => session(ctx.store, 'next'), { code: 'SESSION_LIMIT' });
+  const enrolled = [];
+  for (let i = 0; i < 6; i++) { ctx.advance(1000); enrolled.push(session(ctx.store, `later-${i}`)); }
   ctx.advance(61001);
-  ctx.store.touchSession(active.session_id, 'PostToolUse');
-  const reservation = ctx.store.reserveBytes(closed.session_id, 0);
-  assert.throws(() => session(ctx.store, 'next'), { code: 'SESSION_LIMIT' });
-  ctx.store.releaseReservation(reservation);
-  const next = session(ctx.store, 'next');
-  assert.notEqual(next.session_id, closed.session_id);
-  assert.equal(ctx.store.authenticateSession(active.token).session_id, active.session_id);
-  assert.throws(() => ctx.store.authenticateSession(closed.token), { code: 'UNAUTHORIZED' });
-  assert.throws(() => ctx.store.messageStatus(closed.session_id, message.id), { code: 'NOT_FOUND' });
-  assert.equal(ctx.store.createSnapshot().sessions.length, 2);
+  ctx.store.maintenance();
+  // Nothing is retired: every token and address still works.
+  assert.equal(ctx.store.stats().sessions, 8);
+  for (const record of [oldest, closed, ...enrolled]) assert.equal(ctx.store.authenticateSession(record.token).session_id, record.session_id);
+  // Peers accept a bounded snapshot: open sessions by last activity, then closed ones.
+  ctx.store.touchSession(oldest.session_id, 'PostToolUse');
+  assert.deepEqual(ctx.store.createSnapshot().sessions.map(record => record.session_id),
+    [oldest.session_id, enrolled[5].session_id, enrolled[4].session_id]);
+  const roomy = setup(t, { limits: { snapshotSessions: 10 } });
+  const open = session(roomy.store, 'open');
+  const ended = session(roomy.store, 'ended');
+  roomy.store.closeSession(ended.session_id);
+  assert.deepEqual(roomy.store.createSnapshot().sessions.map(record => record.session_id), [open.session_id, ended.session_id]);
+});
+
+test('a snapshot stops at the byte limit instead of failing', t => {
+  const ctx = setup(t, { limits: { snapshotBytes: 2500 } });
+  for (let i = 0; i < 6; i++) { session(ctx.store, `native-${i}`, { title: `Session ${i}`, task_summary: 'x'.repeat(200) }); ctx.advance(1000); }
+  const snapshot = ctx.store.createSnapshot();
+  assert.ok(snapshot.sessions.length > 0 && snapshot.sessions.length < 6);
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) <= 2500);
+  assert.equal(snapshot.sessions[0].title, 'Session 5');
 });
 
 test('new messages reject future clocks and expiry beyond the configured delivery window', t => {
@@ -313,17 +327,3 @@ test('settled mail leaves the queue for compressed history with no message count
   assert.equal(ctx.store.stats().history.messages, 26);
 });
 
-test('a full directory retires sessions idle for the retention period once their mail settles', t => {
-  const ctx = setup(t, { limits: { snapshotSessions: 2 }, timing: { retentionSeconds: 3600 } });
-  const idle = session(ctx.store, 'idle'), busy = session(ctx.store, 'busy');
-  const message = inbox(ctx, idle);
-  ctx.advance(3600001);
-  ctx.store.touchSession(busy.session_id, 'PostToolUse');
-  ctx.store.maintenance();
-  assert.equal(ctx.store.messageStatus(idle.session_id, message.id).status, 'expired');
-  const next = session(ctx.store, 'next');
-  assert.throws(() => ctx.store.authenticateSession(idle.token), { code: 'UNAUTHORIZED' });
-  assert.equal(ctx.store.authenticateSession(busy.token).session_id, busy.session_id);
-  assert.equal(ctx.store.stats().messages, 0);
-  assert.notEqual(next.session_id, idle.session_id);
-});

@@ -44,7 +44,7 @@ A session address is `<node_id>/<session_id>`, both opaque persistent identifier
 
 Registration records an alias, session title, short task description, optional project label/tags, client kind, adapter/protocol versions, advertised capabilities, delivery modes, and a private adapter credential. Native session IDs remain local adapter metadata. A session's address stays stable as its title or task changes. Updates trigger a fresh authorized advertisement.
 
-Adapters heartbeat a renewable lease. Presence is `online`, `stale`, or `closed`; presence does not imply that the model is currently thinking or available to reply. Messages to stale sessions can be queued until expiry. Closed sessions reject new messages. Resuming a session uses its existing credential and address; a new conversation gets a new address. Enrollment is bounded to 256 retained bindings by default. At capacity, an explicitly closed binding with no retained mail or active reservation may be retired; its next native resume enrolls a new address.
+Adapters heartbeat a renewable lease. Presence is `online`, `stale`, or `closed`; presence does not imply that the model is currently thinking or available to reply. Messages to stale sessions can be queued until expiry. Closed sessions reject new messages. Resuming a session uses its existing credential and address; a new conversation gets a new address. Enrollment is unlimited, and bindings are never retired, so an address stays valid. Discovery snapshots advertise a bounded, most-recently-active subset.
 
 ## Shared operations available to agents
 

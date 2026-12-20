@@ -107,22 +107,8 @@ export class Store {
       const next = { ...record, ...sessionPatch(input), ...(input.workspace !== undefined ? { workspace: input.workspace } : {}), presence: 'online', activity: 'unknown', last_seen_at: iso(this.now()), updated_at: iso(this.now()) };
       this.saveSession(next); return next;
     }
-    if (this.db.prepare('SELECT count(*) AS n FROM sessions').get().n >= this.limits.snapshotSessions) {
-      this.maintenance();
-      // Retire a closed (or retention-length idle) binding with no mail still in
-      // this host's custody and no transfer; its settled mail moves to history.
-      // A resumed native session is enrolled anew by its next SessionStart hook.
-      const idleBefore = iso(this.now() - this.timing.retentionSeconds * 1000);
-      const retired = this.db.prepare(`SELECT id FROM sessions WHERE id<>? AND (json_extract(record,'$.presence')='closed' OR json_extract(record,'$.last_seen_at')<?)
-        AND NOT EXISTS (SELECT 1 FROM messages WHERE owner=sessions.id AND status IN ('queued','retry','persisted_remote'))
-        AND NOT EXISTS (SELECT 1 FROM reservations WHERE session=sessions.id)
-        ORDER BY json_extract(record,'$.presence')<>'closed', json_extract(record,'$.updated_at'), id LIMIT 1`).get(CONSOLE_OPERATOR_ID, idleBefore);
-      if (!retired) fail('SESSION_LIMIT', 'Session directory is full; close unused sessions and wait for their pending mail to settle', 429);
-      this.transaction(() => {
-        for (const row of this.db.prepare('SELECT * FROM messages WHERE owner=?').all(retired.id)) this.retire(row);
-        this.db.prepare('DELETE FROM sessions WHERE id=?').run(retired.id);
-      });
-    }
+    // The directory has no size limit: sessions are never retired, so an
+    // address stays valid for groups and replies however many sessions enroll.
     const id = isOperator ? CONSOLE_OPERATOR_ID : randomUUID();
     const timestamp = iso(this.now());
     const record = { session_id: id, address: `${this.nodeId}/${id}`, client_kind: input.client_kind, coordinator_role: 'main', native_id: input.native_id, workspace: input.workspace ?? '', token: secret(), title: `${input.project_label ? `${input.project_label} ` : ''}${input.client_kind}`, task_summary: '', project_label: '', alias: '', tags: [], visible_peers: ['*'], presence: 'online', activity: 'unknown', created_at: timestamp, last_seen_at: timestamp, updated_at: timestamp, capabilities: this.capabilities(), ...sessionPatch(input) };
@@ -186,11 +172,27 @@ export class Store {
     if (legacyAdapters.has(record.client_kind)) return { ...record, client_kind: 'other', client_adapter: record.client_kind };
     return record;
   }
+  // Peers accept at most `snapshotSessions` records within `snapshotBytes`, so
+  // discovery advertises the most recently active sessions: the console
+  // operator, then open sessions by last activity, then closed ones. Sessions
+  // left out stay enrolled and reachable at their addresses.
   createSnapshot(peerId) {
     return this.transaction(() => {
       const revision = Number(this.db.prepare('SELECT value FROM meta WHERE key=?').get('revision').value) + 1;
-      const snapshot = { node_id: this.nodeId, revision, published_at: iso(this.now()), sessions: this.listLocalSessions(peerId).map(record => this.advertisedRecord(record)) };
-      if (Buffer.byteLength(json(snapshot)) > this.limits.snapshotBytes) fail('LIMIT_EXCEEDED', 'Discovery snapshot is too large', 413);
+      const snapshot = { node_id: this.nodeId, revision, published_at: iso(this.now()), sessions: [] };
+      const rank = record => record.session_id === CONSOLE_OPERATOR_ID ? 0 : record.presence === 'closed' ? 2 : 1;
+      const recent = record => Date.parse(record.presence === 'closed' ? record.updated_at : record.last_seen_at) || 0;
+      const records = this.listLocalSessions(peerId)
+        .sort((a, b) => rank(a) - rank(b) || recent(b) - recent(a) || (a.session_id < b.session_id ? -1 : 1));
+      let bytes = Buffer.byteLength(json(snapshot));
+      for (const record of records) {
+        if (snapshot.sessions.length >= this.limits.snapshotSessions) break;
+        const advertised = this.advertisedRecord(record);
+        const size = Buffer.byteLength(json(advertised)) + 1;
+        if (bytes + size > this.limits.snapshotBytes) break;
+        snapshot.sessions.push(advertised);
+        bytes += size;
+      }
       this.db.prepare('UPDATE meta SET value=? WHERE key=?').run(String(revision), 'revision'); return snapshot;
     });
   }
@@ -736,7 +738,8 @@ export class Store {
     return { messages_deleted: deleted, blobs_deleted: blobs, staging_deleted: staging };
   }
   stats() {
-    return { blob_bytes: this.hostBytes(), reserved_bytes: this.db.prepare('SELECT coalesce(sum(host_bytes),0) AS n FROM reservations').get().n, messages: this.db.prepare('SELECT count(*) AS n FROM messages').get().n, history: this.history.stats(), sessions: this.db.prepare('SELECT count(*) AS n FROM sessions').get().n, session_usage: this.db.prepare('SELECT id FROM sessions ORDER BY id').all().map(row => ({ session_id: row.id, retained_attachment_bytes: this.sessionBytes(row.id) })), limits: this.limits };
+    return { blob_bytes: this.hostBytes(), reserved_bytes: this.db.prepare('SELECT coalesce(sum(host_bytes),0) AS n FROM reservations').get().n, messages: this.db.prepare('SELECT count(*) AS n FROM messages').get().n, history: this.history.stats(), sessions: this.db.prepare('SELECT count(*) AS n FROM sessions').get().n, session_usage: this.db.prepare(`SELECT m.owner AS session_id, sum(a.bytes) AS retained_attachment_bytes FROM attachments a
+      JOIN messages m ON m.key=a.message_key GROUP BY m.owner HAVING sum(a.bytes)>0 ORDER BY m.owner`).all().map(row => ({ ...row })), limits: this.limits };
   }
   close() { this.db.close(); }
 }

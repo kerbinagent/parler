@@ -158,16 +158,11 @@ export async function startDaemon({
     client_kind: 'human', title: operatorTitle(),
   };
 
-  function consoleOperator({ readOnly = false } = {}) {
+  function consoleOperator() {
     if (operator && Date.now() - Date.parse(operator.last_seen_at) < config.timing.presenceSeconds * 500) return operator;
-    try {
-      operator = store.registerSession({ ...operatorProfile, native_id: CONSOLE_OPERATOR_ID });
-      dirty = true;
-      return operator;
-    } catch (error) {
-      if (readOnly && error instanceof AppError && error.code === 'SESSION_LIMIT') return operatorProfile;
-      throw error;
-    }
+    operator = store.registerSession({ ...operatorProfile, native_id: CONSOLE_OPERATOR_ID });
+    dirty = true;
+    return operator;
   }
 
   function checkWake() {
@@ -856,7 +851,7 @@ export async function startDaemon({
     view = createConversationView({ store, groups, label: config.label, peerLabel: id => peerMap.get(id)?.label,
       requestPeer, consolePeers: () => [...peerMap.values()].filter(permitsConsoleHistory),
     });
-    webConsole = await startWebConsole({ overview: () => view.overview(consoleOperator({ readOnly: true })),
+    webConsole = await startWebConsole({ overview: () => view.overview(consoleOperator()),
       conversation: view.conversation, joinGroup: joinConsoleGroup, removeMember: removeConsoleMember, sendMessage: sendConsoleMessage,
       sendUpload: sendConsoleUpload, attachment: consoleAttachment, envelopeBytes: config.limits.envelopeBytes, tailnet: consoleTailnet,
     });

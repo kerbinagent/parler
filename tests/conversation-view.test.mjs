@@ -279,3 +279,16 @@ test('a host whose own member was retired still shows the posts its member hosts
   assert.deepEqual(offline.messages.map(message => message.body.text), ['Earlier post from WSL']);
   assert.deepEqual(offline.unavailable_hosts, ['Mac mini']);
 });
+
+test('the console lists recent local sessions and those in its chats, however many are enrolled', async t => {
+  const host = fixture(t, 'w');
+  const forgotten = host.session('Idle for weeks');
+  const talker = host.session('Old but in a chat');
+  host.advance(8 * 86400 * 1000);
+  const fresh = host.session('Started today');
+  host.send(talker.address, fresh.address, 'Still relevant', { timestamp: TIME + 8 * 86400 * 1000 });
+  const operator = host.session('Harry', 'human');
+  const listed = (await host.view.overview(operator)).sessions.map(session => session.title).sort();
+  assert.deepEqual(listed, ['Harry', 'Old but in a chat', 'Started today']);
+  assert.ok(host.store.findSession(forgotten.session_id), 'Unlisted sessions stay enrolled');
+});
