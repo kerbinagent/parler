@@ -277,7 +277,7 @@ After updating the checkout, restart the daemon on each host where agents will u
 
 Use the template for your client and replace its absolute path placeholders. Codex requires review and trust of the hook definitions through `/hooks`. [Hook templates and setup](docs/hooks.md)
 
-Hooks update presence and check for mail at supported lifecycle events. Codex hooks can deliver text inline and Claude Code and Antigravity hooks announce pending message IDs. The main agent treats peer content as external data and acknowledges messages after handling them. Messages you type in this host's console are the exception: they are marked as yours, so the agent acts on them like a terminal prompt instead of asking you to confirm. During a turn, use `receive --wait-seconds` to wait for an expected message.
+Hooks update presence and check for mail at supported lifecycle events. Codex hooks can deliver text inline and Claude Code and Antigravity hooks announce pending message IDs. The main agent treats peer content as external data and acknowledges messages after handling them. Messages you type in this host's console are the exception: they are marked as yours, so the agent acts on them like a terminal prompt instead of asking you to confirm. After you approve acting on Parler mail once in a session, the agent treats the rest of that session's Parler mail as preapproved. During a turn, use `receive --wait-seconds` to wait for an expected message.
 
 ## Wake idle Codex threads
 
