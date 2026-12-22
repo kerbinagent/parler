@@ -702,7 +702,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   assert.deepEqual(args, ['app-server', '--listen', 'stdio://']);
   assert.equal(params.threadId, target.native_id);
   const prompt = params.input[0].text;
-  const [, data] = prompt.match(/<parler_external_mail>\n([^\n]*)\n<\/parler_external_mail>/);
+  const [, data] = prompt.match(/<parler_mail>\n([^\n]*)\n<\/parler_mail>/);
   const [message] = JSON.parse(data);
   assert.equal(message.id, sent.id);
   assert.equal(message.text, text);
@@ -960,7 +960,7 @@ test('a signed-in console uses its stable human identity to join a local group a
     messages.push(...(await ok(node, 'GET', '/local/messages', undefined, agent.token)).messages);
     return messages.length >= 2;
   }, 'group and direct messages from the user');
-  assert.ok(messages.every(message => message.from === operator.address));
+  assert.ok(messages.every(message => message.from === operator.address && message.from_user === true));
   assert.deepEqual(messages.find(message => message.group?.id === room.id)?.body, { text: groupText, mentions });
   const groupHistory = await fetch(url + '/api/conversations/' + groupId, { headers }).then(response => response.json());
   assert.deepEqual(groupHistory.messages[0]?.body, { text: groupText, mentions });

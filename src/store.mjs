@@ -477,6 +477,9 @@ export class Store {
       attachment_ids: attachments.map(item => item.id), retain_until: iso(Math.max(...rows.map(row => row.retain))), deliveries,
     };
   }
+  // Peers cannot send from this node's address, and only the signed-in
+  // console can post as its operator, so this mail was written by the user.
+  fromUser(envelope) { return envelope.from === `${this.nodeId}/${CONSOLE_OPERATOR_ID}`; }
   receive(id, { limit = 20, leaseSeconds = 60 } = {}) {
     this.getSession(id);
     if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(leaseSeconds) || leaseSeconds < 1 || leaseSeconds > 3600) fail('INVALID_INPUT', 'Invalid inbox limit or lease duration');
@@ -486,7 +489,10 @@ export class Store {
       const messages = rows.map(row => {
         const token = secret(), lease = Math.min(row.expires, this.now() + leaseSeconds * 1000);
         this.db.prepare('UPDATE messages SET lease=?,delivery_token=?,announced=1 WHERE key=?').run(lease, token, row.key);
-        return { ...parse(row.envelope), delivery_token: token, lease_until: iso(lease), retain_until: iso(row.retain) };
+        // Envelopes may carry unknown fields, so only this host sets from_user.
+        const { from_user: _, ...envelope } = parse(row.envelope);
+        return { ...envelope, ...(this.fromUser(envelope) ? { from_user: true } : {}),
+          delivery_token: token, lease_until: iso(lease), retain_until: iso(row.retain) };
       });
       return { messages };
     });
@@ -618,7 +624,7 @@ export class Store {
       if (address(envelope.from).sessionId === CONSOLE_OPERATOR_ID) {
         directory ??= this.directorySessions();
         const operator = directory.find(record => record.address === envelope.from && record.client_kind === 'human');
-        sender = { name: operator?.title || 'Host operator' };
+        sender = { kind: this.fromUser(envelope) ? 'user' : 'human', name: operator?.title || 'Host operator' };
       }
       let message = codexMailRecord({ ...envelope, sender, inline_ref: row.digest, text: envelope.body.text, attachments: envelope.attachments ?? [] });
       let size = Buffer.byteLength(codexMailJson(message));

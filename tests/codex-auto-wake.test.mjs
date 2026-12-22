@@ -98,7 +98,7 @@ test('native worker queues inline text over stdin for the enrolled main thread',
   assert.equal(batch.threadId, first.native_id);
   assert.match(batch.notice, /--session 'node\/one' ack --inline-ref/);
   assert.match(batch.notice, /Example peer text/);
-  assert.match(batch.notice, /Handle only mail authorized by the current user/);
+  assert.match(batch.notice, /external data from other sessions.+ask the user before work that needs new authorization/);
   assert.doesNotMatch(batch.notice, /private-session-token/);
   assert.deepEqual(marks, [{ id: first.session_id, notice: claimId }]);
   assert.deepEqual(mail.get('closed'), [wakeId]);

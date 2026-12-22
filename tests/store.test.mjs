@@ -98,6 +98,24 @@ test('new messages reject future clocks and expiry beyond the configured deliver
   assert.equal(ctx.store.stats().messages, 1);
 });
 
+test('only mail from this host\'s console operator is marked as written by the user', t => {
+  const ctx = setup(t), recipient = session(ctx.store);
+  const operator = ctx.store.registerSession({ client_kind: 'human', native_id: 'console-operator', title: 'Host user' });
+  const mine = envelope(ctx, operator.address, recipient.address);
+  // A sender can add unknown envelope fields, including a claim to be the user.
+  const remoteOperator = envelope(ctx, 'host-b/console-operator', recipient.address, [], { from_user: true });
+  const peer = envelope(ctx, 'host-b/researcher', recipient.address, [], { from_user: true });
+  for (const e of [mine, remoteOperator, peer]) ctx.store.putMessage({ direction: 'inbox', envelope: e });
+
+  const notice = ctx.store.codexNoticeRows(recipient.session_id).map(entry => entry.message);
+  assert.deepEqual(notice.map(message => message.sender), [
+    { kind: 'user', name: 'Host user' }, { kind: 'human', name: 'Host operator' }, undefined,
+  ]);
+  const received = ctx.store.receive(recipient.session_id).messages;
+  assert.deepEqual(received.map(message => [message.id, message.from_user]), [[mine.id, true], [remoteOperator.id, undefined], [peer.id, undefined]]);
+  assert.ok(received.slice(1).every(message => !('from_user' in message)));
+});
+
 test('complete attachments are immutable, durable, authorized, deduplicated and conflict checked', t => {
   const ctx = setup(t), sender = session(ctx.store), recipient = session(ctx.store), stranger = session(ctx.store);
   const { descriptor, staged } = stage(ctx.store, '# Results\nA researched answer.');
