@@ -586,7 +586,7 @@ function directRecipient(chat) {
 
 function canMessage(session) {
   const operator = state.overview?.operator;
-  return Boolean(operator?.address && session && session.address !== operator.address && session.presence !== 'closed' && session.can_message !== false);
+  return Boolean(operator?.address && session && session.address !== operator.address && session.can_message !== false);
 }
 
 function profileSession(address) {
@@ -877,8 +877,8 @@ function updateDetails(chat) {
   const closed = members.filter(member => member.removable && member.presence === 'closed').length;
   if (closed) {
     section.append(node('p', 'member-note', closed === 1
-      ? 'One member\u2019s session is closed. Remove it so the group stops sending it messages.'
-      : closed + ' members\u2019 sessions are closed. Remove them so the group stops sending them messages.'));
+      ? 'One member\u2019s session is closed. New messages wait for it to reopen. Remove it if it won\u2019t come back.'
+      : closed + ' members\u2019 sessions are closed. New messages wait for them to reopen. Remove any that won\u2019t come back.'));
   }
   section.append(list);
   get('details-content').replaceChildren(summary, section);
@@ -1663,6 +1663,32 @@ const statusIcons = new Map([
   ['acknowledged', 'checks'], ['expired', 'alert'], ['rejected', 'alert'],
 ]);
 
+function nameList(addresses, chat) {
+  const names = addresses.map(address => nameFor(address, chat));
+  if (names.length > 3) return names.slice(0, 2).join(', ') + ' and ' + (names.length - 2) + ' others';
+  return names.length > 1 ? names.slice(0, -1).join(', ') + ' and ' + names.at(-1) : names[0];
+}
+
+// Says who missed a message. The status icon shows only the best outcome.
+function deliveryNote(message, chat) {
+  const recipient = chat?.kind === 'direct' ? chat.members?.find(member => member !== message.from) : undefined;
+  const deliveries = message.deliveries ?? (recipient ? [{ to: recipient, status: message.status }] : []);
+  const withStatus = test => deliveries.filter(test).map(({ to }) => to);
+  const missed = message.deliveries ? withStatus(({ status }) => status === 'rejected') : [];
+  const unread = message.deliveries ? withStatus(({ status }) => status === 'expired') : [];
+  const waiting = withStatus(({ to, status }) => ['queued', 'retry', 'persisted_remote'].includes(status)
+    && state.sessions.get(to)?.presence === 'closed');
+  if (!missed.length && !unread.length && !waiting.length) return null;
+  const read = message.deliveries ? withStatus(({ status }) => status === 'acknowledged') : [];
+  const parts = [];
+  if (read.length) parts.push('read by ' + nameList(read, chat));
+  if (waiting.length) parts.push('waiting for ' + nameList(waiting, chat) + ' to reopen');
+  if (unread.length) parts.push('expired unread by ' + nameList(unread, chat));
+  if (missed.length) parts.push('not delivered to ' + nameList(missed, chat));
+  const text = parts.join(' \u00b7 ');
+  return { text: text[0].toLocaleUpperCase() + text.slice(1), failed: missed.length > 0 || unread.length > 0 };
+}
+
 function messageRow(message, chat, { first, last, own, showName, showAvatar }) {
   const authorName = nameFor(message.from, chat);
   const row = node('article', 'message-row');
@@ -1727,6 +1753,12 @@ function messageRow(message, chat, { first, last, own, showName, showAvatar }) {
     bubble.append(list);
   }
   if (body) bubble.append(body);
+  const delivery = own ? deliveryNote(message, chat) : null;
+  const note = delivery && node('p', 'delivery-note', delivery.text);
+  if (note) {
+    note.dataset.failed = String(delivery.failed);
+    bubble.append(note);
+  }
   const metadata = node('div', 'message-meta');
   const date = dateFor(message.created_at);
   if (date) {
@@ -1747,7 +1779,7 @@ function messageRow(message, chat, { first, last, own, showName, showAvatar }) {
   }
   // Reserve room on the last text line so the time sits inside the bubble,
   // bottom-right, without overlapping the message.
-  const lastBlock = body?.lastElementChild;
+  const lastBlock = note ?? body?.lastElementChild;
   const inline = lastBlock?.tagName === 'P';
   const spacer = node(inline ? 'span' : 'div', 'meta-spacer');
   spacer.setAttribute('aria-hidden', 'true');
@@ -1773,7 +1805,7 @@ function renderHistory(thread, { follow = false } = {}) {
   const members = chat?.members ?? [];
   const viewingAsParticipant = Boolean(operator && (members.includes(operator) || chat?.operator_joined));
   const signature = JSON.stringify([thread.id, chat?.membership, viewingAsParticipant, thread.ready, thread.next, thread.error, thread.loadingEarlier, thread.missing,
-    thread.messages.map(message => [messageKey(message), message.status, nameFor(message.from, chat), authorKind(message)])]);
+    thread.messages.map(message => [messageKey(message), message.status, nameFor(message.from, chat), authorKind(message), deliveryNote(message, chat)])]);
   if (signature === thread.rendered) {
     latestButton();
     return;

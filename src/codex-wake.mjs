@@ -188,17 +188,18 @@ function connectCodexStdio(command, signal) {
   return { ...rpc, embedded: true, async close() { signal.removeEventListener('abort', stop); stop(); await closed; } };
 }
 
-async function connectWakeTransport({ socketPath, command, signal }) {
+async function connectWakeTransport({ socketPath, command, signal, sharedOnly }) {
   if (socketPath) {
     const target = await inspectCodexSocket(socketPath, command === 'codex' && socketPath === defaultCodexSocket());
     if (target) return connectCodex(target, signal);
   }
-  if (command) return connectCodexStdio(command, signal);
+  if (command && !sharedOnly) return connectCodexStdio(command, signal);
   throw unavailable();
 }
 
-export async function queueCodexNotice({ socketPath, command, signal, threadId, stateDir, sessionAddress, claim, release, idleOnly = false }) {
-  const client = await connectWakeTransport({ socketPath, command, signal });
+export async function queueCodexNotice({ socketPath, command, signal, threadId, stateDir, sessionAddress, claim, release, idleOnly = false, loadedOnly = false }) {
+  // Only the shared server knows whether a thread is loaded.
+  const client = await connectWakeTransport({ socketPath, command, signal, sharedOnly: loadedOnly });
   let claimId, accepted = false, uncertain = false;
   try {
     await client.request('initialize', {
@@ -212,7 +213,7 @@ export async function queueCodexNotice({ socketPath, command, signal, threadId, 
         thread.agentNickname != null || (thread.source && typeof thread.source === 'object' && 'subAgent' in thread.source)) {
       throw new AppError('CODEX_THREAD_UNSUPPORTED', 'Codex wake requires a durable main Codex thread');
     }
-    if (idleOnly && thread.status?.type === 'notLoaded') return { status: 'thread_not_loaded' };
+    if ((idleOnly || loadedOnly) && thread.status?.type === 'notLoaded') return { status: 'thread_not_loaded' };
     if (idleOnly && thread.status?.type === 'active') return { status: 'thread_busy' };
     if (!['idle', ...(idleOnly ? [] : ['active', 'notLoaded'])].includes(thread.status?.type)) return { status: 'thread_unavailable' };
 

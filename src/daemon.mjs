@@ -186,7 +186,8 @@ export async function startDaemon({
     if (sender.nodeId !== peer.node_id || recipient.nodeId !== config.node_id) fail('FORBIDDEN', 'Peer does not own sender or destination is not local', 403);
     if (!permit(peer.allowed_sources, sender.sessionId) || !permit(peer.allowed_destinations, recipient.sessionId)) fail('FORBIDDEN', 'Peer may not address this session', 403);
     const session = store.findSession(recipient.sessionId);
-    if (!session || session.presence === 'closed' || session.closed) fail('SESSION_CLOSED', 'Destination session is unavailable or closed', 410);
+    // A closed session can be resumed, so its inbox holds mail until expiry.
+    if (!session) fail('SESSION_CLOSED', 'Destination session no longer exists', 410);
     if (session.visible_peers && !permit(session.visible_peers, peer.node_id)) fail('FORBIDDEN', 'Destination is not enrolled for this peer', 403);
     return session;
   };
@@ -221,7 +222,7 @@ export async function startDaemon({
         const sender = address(envelope.from), destination = address(envelope.to);
         if (sender.nodeId !== remotePeer.node_id || destination.nodeId !== config.node_id || !permit(remotePeer.allowed_sources, sender.sessionId) || !permit(remotePeer.allowed_destinations, destination.sessionId)) fail('FORBIDDEN', 'Peer does not own the allowed source or destination', 403);
         // A retired session holds no mail, so there is no earlier receipt to return.
-        if (!store.findSession(destination.sessionId)) fail('SESSION_CLOSED', 'Destination session is unavailable or closed', 410);
+        if (!store.findSession(destination.sessionId)) fail('SESSION_CLOSED', 'Destination session no longer exists', 410);
         const duplicate = store.checkDuplicate('inbox', envelope);
         if (duplicate) throw new DuplicateReceipt(duplicate);
         const owner = authorizeDestination(remotePeer, envelope);
@@ -311,10 +312,7 @@ export async function startDaemon({
         if (recipient.nodeId !== config.node_id) {
           const peer = peerMap.get(recipient.nodeId);
           if (!peer || !peer.token || !peer.endpoint) fail('PEER_NOT_PAIRED', 'Destination host is not paired', 403);
-        } else {
-          const target = store.findSession(recipient.sessionId);
-          if (!target || target.presence === 'closed' || target.closed) fail('SESSION_CLOSED', 'Destination session is closed', 410);
-        }
+        } else if (!store.findSession(recipient.sessionId)) fail('SESSION_CLOSED', 'Destination session no longer exists', 410);
         if (input.reply_to) {
           const original = store.messageStatus(owner, input.reply_to);
           const originalEnvelope = original.envelope ?? original;
@@ -593,7 +591,7 @@ export async function startDaemon({
         if (session.presence === 'closed' || session.closed) fail('SESSION_CLOSED', 'Resume session before sending', 410);
         const upload = await parseUpload(request, { localSession: session });
         const result = await commitUpload(upload, 'outbox', session);
-        json(response, 202, result); return;
+        json(response, 202, store.markClosedRecipients(result)); return;
       }
       if (route === '/local/messages' && method === 'GET') {
         const limit = positiveInt(url.searchParams.get('limit'), 20, 100, 'limit');
@@ -644,7 +642,7 @@ export async function startDaemon({
       const match = /^\/local\/messages\/([A-Za-z0-9_-]+)(?:\/(ack|attachments)(?:\/([A-Za-z0-9_-]+))?)?$/.exec(route);
       if (match) {
         const messageId = identifier(match[1], 'message id');
-        if (!match[2] && method === 'GET') { json(response, 200, store.messageStatus(id, messageId)); return; }
+        if (!match[2] && method === 'GET') { json(response, 200, store.markClosedRecipients(store.messageStatus(id, messageId))); return; }
         if (match[2] === 'ack' && method === 'POST') {
           const input = await readJson(request, config.limits.envelopeBytes);
           json(response, 200, store.ack(id, messageId, input.delivery_token)); return;
@@ -733,8 +731,7 @@ export async function startDaemon({
       if (destination.nodeId === config.node_id) {
         if (envelope.status === 'persisted_remote') receipt = store.getReceipt(config.node_id, envelope.id);
         else {
-          const target = store.findSession(destination.sessionId);
-          if (!target || target.presence === 'closed' || target.closed) fail('SESSION_CLOSED', 'Destination session is closed', 410);
+          if (!store.findSession(destination.sessionId)) fail('SESSION_CLOSED', 'Destination session no longer exists', 410);
           const attachments = (envelope.attachments ?? []).map(item => store.attachment(sender.sessionId, envelope.id, item.id));
           receipt = putMessage({ direction: 'inbox', envelope: stripWorkerFields(envelope), stagedAttachments: attachments });
         }

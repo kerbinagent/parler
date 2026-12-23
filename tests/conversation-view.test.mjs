@@ -222,6 +222,48 @@ test('a group message shows its best delivery, so a closed member does not mark 
   assert.deepEqual(await statuses(), { mixed: 'acknowledged', pending: 'expired', lost: 'rejected' });
 });
 
+test('a group message lists who missed it, before and after its copies are archived', async t => {
+  const host = fixture(t, 'a');
+  const owner = host.session('Owner'), reader = host.session('Reader'), missed = host.session('Missed'), unread = host.session('Unread');
+  const operator = host.session('Console', 'human');
+  const room = host.room(owner, reader, 'Outcomes');
+  room.members = [owner, reader, missed, unread, operator].map(member => member.address).sort();
+  for (const [to, status] of [[missed, 'rejected'], [reader, 'acknowledged'], [unread, 'persisted_remote'], [operator, 'persisted_remote']]) {
+    if (to === reader) host.advance(1000);
+    const envelope = host.send(owner.address, to.address, 'Update', { group: room, logicalId: 'post' });
+    host.store.setDeliveryResult(envelope.id, { status });
+  }
+  const load = async () => {
+    const [message] = (await host.view.conversation(groupConversationId(room.id))).messages;
+    return [message.status, Object.fromEntries(message.deliveries.map(({ to, status }) => [to, status]))];
+  };
+  assert.deepEqual(await load(), ['acknowledged', { [missed.address]: 'rejected', [reader.address]: 'acknowledged',
+    [unread.address]: 'persisted_remote', [operator.address]: 'persisted_remote' }]);
+
+  // A recipient on this host shows its read before the sender's next receipt poll.
+  const early = host.send(owner.address, reader.address, 'Second', { group: room, logicalId: 'early', timestamp: TIME + 1 });
+  host.delivered(early);
+  host.store.setDeliveryResult(early.id, { status: 'persisted_remote' });
+  const { delivery_token } = host.store.receive(reader.session_id).messages[0];
+  host.store.ack(reader.session_id, early.id, delivery_token);
+  assert.deepEqual(host.store.groupDeliveries(owner.address, 'early'), [{ to: reader.address, status: 'acknowledged' }]);
+  host.store.db.prepare('DELETE FROM messages WHERE json_extract(envelope,\'$.group.message_id\')=?').run('early');
+
+  // Only the rejected copy is archived so far; the read copy still sets the status.
+  host.advance(7 * 86400000 - 1000);
+  host.store.maintenance();
+  assert.equal(host.store.stats().messages, 3);
+  const [status, deliveries] = await load();
+  assert.equal(status, 'acknowledged');
+  assert.equal(deliveries[missed.address], 'rejected');
+
+  host.advance(86400000);
+  host.store.maintenance();
+  assert.equal(host.store.stats().messages, 0);
+  // A console never acknowledges, so its expired copy is not a missed message.
+  assert.deepEqual(await load(), ['acknowledged', { [missed.address]: 'rejected', [unread.address]: 'expired' }]);
+});
+
 test('a host whose own member was retired still shows the posts its member hosts hold', async t => {
   // A room hosted on "w" whose only local member was retired when the session
   // directory filled; its members on "m" kept posting, so "w" holds no copies.

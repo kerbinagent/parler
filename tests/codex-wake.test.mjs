@@ -6,6 +6,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { createCodexWakeWorker } from '../src/codex-auto-wake.mjs';
 import { validateCodexSocket, watchCodexInbox } from '../src/codex-wake.mjs';
 
 const binding = {
@@ -156,6 +157,29 @@ test('Codex wake targets the enrolled idle thread with bounded inline mail and d
   const restarted = new AbortController();
   await watchCodexInbox({ ...options, signal: restarted.signal, onStatus: () => restarted.abort() });
   assert.equal(calls.length, before, 'restarting does not enqueue an already marked wake notice');
+});
+
+test('the wake worker reaches a closed session only once Codex has its thread open again', { timeout: 5000 }, async t => {
+  let status = 'notLoaded', now = 0;
+  const { calls, options } = await fixture(t, { readThread: () => ({ status: { type: status } }) });
+  const session = { ...binding, session_id: 'parler-session', presence: 'closed' };
+  let queued = false;
+  const store = {
+    listCodexWakeSessions: () => queued ? [] : [session], getSession: () => session, hasCodexNotice: () => !queued,
+    claimCodexNotice: () => ({ claim_id: claimId, messages: [directMail] }),
+    completeCodexNotice: (_id, _claim, accepted) => { queued = accepted; },
+  };
+  const worker = createCodexWakeWorker({ stateDir: options.stateDir, store, socketPath: options.socketPath, command: 'missing-codex', now: () => now });
+  t.after(() => worker.close());
+  const added = () => calls.filter(call => call.method === 'thread/queue/add').length;
+  await worker.tick();
+  assert.equal(calls.filter(call => call.method === 'thread/read').length, 1);
+  assert.equal(added(), 0, 'an unopened thread keeps its mail in the Parler inbox');
+  status = 'idle';
+  now += 1000;
+  await worker.tick();
+  assert.equal(added(), 1);
+  assert.equal(queued, true);
 });
 
 test('Codex wake retries local marking without re-queueing a confirmed notice', { timeout: 3000 }, async t => {

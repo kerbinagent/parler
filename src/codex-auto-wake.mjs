@@ -36,20 +36,26 @@ export function createCodexWakeWorker({ stateDir, store, command = 'codex',
     if (timestamp < commandUnavailableUntil) return;
 
     const nextIndex = candidates.findIndex(session => session.session_id === lastSessionId) + 1;
-    for (const { session_id: sessionId } of [...candidates.slice(nextIndex), ...candidates.slice(0, nextIndex)]) {
+    const isClosed = ({ session_id: id }) => Number(store.getSession(id).presence === 'closed');
+    const queue = [...candidates.slice(nextIndex), ...candidates.slice(0, nextIndex)].sort((a, b) => isClosed(a) - isClosed(b));
+    for (const { session_id: sessionId } of queue) {
       const attempt = attempts.get(sessionId) ?? { nextAt: 0, failures: 0 };
       if (attempt.nextAt > timestamp || attempt.accepted) continue;
       const session = store.getSession(sessionId);
       if (session.client_kind !== 'codex' || session.coordinator_role !== 'main' ||
-          session.presence === 'closed' || session.closed || !THREAD_ID.test(session.native_id)) continue;
+          !THREAD_ID.test(session.native_id)) continue;
       if (!store.hasCodexNotice(sessionId)) continue;
 
       address(session.address);
+      // Codex runs its start hook at the next prompt, so a reopened thread still
+      // looks closed here. The shared server knows whether it is loaded; a
+      // private process can't tell, so mail then waits for the hook.
+      const reopenedOnly = session.presence === 'closed';
       attempts.set(sessionId, attempt);
       lastSessionId = sessionId;
       const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(timeoutMs)]);
       try {
-        const result = await queueCodexNotice({ socketPath, command, signal, threadId: session.native_id, stateDir,
+        const result = await queueCodexNotice({ socketPath, command, signal, loadedOnly: reopenedOnly, threadId: session.native_id, stateDir,
           sessionAddress: session.address, claim: () => store.claimCodexNotice(sessionId),
           release: id => store.completeCodexNotice(sessionId, id, false) });
         if (result.claimId) {

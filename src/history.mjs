@@ -25,6 +25,7 @@ export const ARCHIVED_SQL = `EXISTS (SELECT 1 FROM history h
 // only when every copy failed (for example, all recipients' sessions closed).
 const STATUS_ORDER = ['acknowledged', 'persisted_remote', 'retry', 'queued', 'expired', 'rejected'];
 const statusRank = status => { const rank = STATUS_ORDER.indexOf(status); return rank < 0 ? STATUS_ORDER.length : rank; };
+export const bestStatus = statuses => [...statuses].sort((a, b) => statusRank(a) - statusRank(b))[0];
 export function bestStatusSql(partition) {
   const rank = STATUS_ORDER.map((status, index) => `WHEN '${status}' THEN ${index}`).join(' ');
   const name = STATUS_ORDER.map((status, index) => `WHEN ${index} THEN '${status}'`).join(' ');
@@ -66,6 +67,10 @@ function envelopeDictionary(nodeId) {
 
 export function createHistory(db, nodeId) {
   db.exec(SCHEMA);
+  // Recipients that never read a group message, as JSON [address, status] pairs.
+  if (!db.prepare('PRAGMA table_info(history)').all().some(column => column.name === 'undelivered')) {
+    db.exec('ALTER TABLE history ADD COLUMN undelivered TEXT');
+  }
   const dictionary = envelopeDictionary(nodeId);
   const pack = envelope => Buffer.concat([
     Buffer.of(FORMAT_DEFLATE), deflateRawSync(Buffer.from(JSON.stringify(envelope)), { level: 9, dictionary }),
@@ -92,6 +97,9 @@ export function createHistory(db, nodeId) {
   const at = db.prepare(`${columns} AND h.created_at=?`);
   const bySeq = db.prepare('SELECT envelope,status FROM history WHERE seq=?');
   const archivedStatus = db.prepare('SELECT seq,status FROM history WHERE logical_id=? AND sender=?');
+  const undeliveredFor = db.prepare(`SELECT h.seq,h.undelivered FROM history h JOIN history_addresses a ON a.id=h.sender
+    WHERE h.logical_id=? AND a.address=?`);
+  const setUndelivered = db.prepare('UPDATE history SET undelivered=? WHERE seq=?');
   const setStatus = db.prepare('UPDATE history SET status=? WHERE seq=?');
   const totals = db.prepare('SELECT count(*) AS messages, coalesce(sum(length(envelope)),0) AS compressed_bytes FROM history');
 
@@ -99,8 +107,25 @@ export function createHistory(db, nodeId) {
     return addressId.get(address)?.id ?? Number(addAddress.run(address).lastInsertRowid);
   }
 
+  function undelivered(sender, logicalId) {
+    const stored = undeliveredFor.get(logicalId, sender)?.undelivered;
+    return stored ? JSON.parse(stored).map(([to, status]) => ({ to, status })) : [];
+  }
+
   // Called inside the store transaction that deletes the live row.
   function archive(row) {
+    const added = archiveMessage(row);
+    if (row.direction === 'outbox' && ['rejected', 'expired'].includes(row.status)) {
+      const envelope = JSON.parse(row.envelope);
+      if (envelope.group) {
+        const { seq, undelivered: stored } = undeliveredFor.get(envelope.group.message_id, row.sender);
+        setUndelivered.run(JSON.stringify([...(stored ? JSON.parse(stored) : []), [envelope.to, row.status]]), seq);
+      }
+    }
+    return added;
+  }
+
+  function archiveMessage(row) {
     const envelope = JSON.parse(row.envelope);
     const conversation = conversationOf(envelope);
     const createdAt = Date.parse(envelope.created_at);
@@ -152,7 +177,7 @@ export function createHistory(db, nodeId) {
   }
 
   return {
-    archive, page, load,
+    archive, page, load, undelivered,
     rooms: () => allRooms.all(),
     room: conversation => roomFor.get(conversation),
     stats: () => ({ ...totals.get() }),

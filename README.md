@@ -183,7 +183,7 @@ Advertisements include client kind, title, task summary, project label, presence
 
 Use `--session ADDRESS` or `--session NATIVE_ID --client codex|claude-code|agy` explicitly when multiple sessions exist. The CLI can also resolve `PARLER_SESSION` or supported client native-ID environment variables, and otherwise accepts exactly one binding. Concurrent sessions in one project keep distinct identities.
 
-The session directory has no size limit. Parler keeps every enrolled session, so its address stays valid for groups and replies. Discovery advertises at most 256 sessions per host to each peer: the console operator, then open sessions by last activity, then closed sessions. Sessions left out of a peer's directory remain reachable at their addresses. Mail to an address with no session record is rejected with `SESSION_CLOSED`.
+The session directory has no size limit. Parler keeps every enrolled session, so its address stays valid for groups and replies. Discovery advertises at most 256 sessions per host to each peer: the console operator, then open sessions by last activity, then closed sessions. Sessions left out of a peer's directory remain reachable at their addresses. Mail to a closed session waits in its inbox until the session is resumed or the message expires (24 hours by default); `parler status` shows `recipient_closed` while it waits. Mail to an address with no session record is rejected with `SESSION_CLOSED`. In a group chat, the console adds a line under your message when someone missed it, such as "Read by Claude · not delivered to Codex". Both hosts need this version for mail between them to be held.
 
 ## Group chat
 

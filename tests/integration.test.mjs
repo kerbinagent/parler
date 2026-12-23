@@ -559,6 +559,46 @@ test('a retired session in a group roster is reported closed, locally and across
   assert.equal(delivery(live.address).status, 'persisted_remote');
 });
 
+test('mail for closed sessions is held and delivered when they resume, locally and across hosts', { timeout: 20_000 }, async t => {
+  const [a, b] = await fixture(t);
+  await pair(a, b);
+  const sender = await register(a, 'claude-code', 'Sender');
+  const nearby = await register(a, 'codex', 'Closed here');
+  const faraway = await register(b, 'codex', 'Closed there');
+  await cli(a, ['--session', sender.address, 'sessions', '--refresh']);
+  const group = await ok(a, 'POST', '/local/groups', { title: 'Held mail', members: [nearby.address, faraway.address] }, sender.token);
+  await waitFor(async () => {
+    const { groups } = await ok(b, 'GET', '/local/groups', undefined, faraway.token);
+    return groups.some(room => room.id === group.id && room.membership === 'joined');
+  }, 'invited group registration');
+  await ok(a, 'POST', '/local/session/close', {}, nearby.token);
+  await ok(b, 'POST', '/local/session/close', {}, faraway.token);
+  await cli(a, ['--session', sender.address, 'sessions', '--refresh']);
+
+  const post = await ok(a, 'POST', '/local/messages', { group_id: group.id, kind: 'message', body: { text: 'For later' } }, sender.token);
+  const direct = await ok(a, 'POST', '/local/messages', { to: nearby.address, kind: 'request', body: { text: 'Direct, for later' } }, sender.token);
+  assert.equal(direct.recipient_closed, true);
+  const status = () => ok(a, 'GET', `/local/messages/${post.id}`, undefined, sender.token);
+  const held = await waitFor(async () => {
+    const current = await status();
+    return current.deliveries.every(delivery => delivery.status === 'persisted_remote') && current;
+  }, 'mail held by both hosts');
+  assert.deepEqual(held.deliveries.map(delivery => delivery.recipient_closed), [true, true]);
+
+  for (const [node, member, expected] of [[a, nearby, 2], [b, faraway, 1]]) {
+    await restart(node);
+    await ok(node, 'POST', '/local/sessions/register', { client_kind: 'codex', native_id: member.native_id });
+    const notice = await ok(node, 'POST', '/local/notices', { event: 'SessionStart', inline: true }, member.token);
+    assert.equal(notice.messages.length, expected);
+    for (const { inline_ref } of notice.messages) await ok(node, 'POST', '/local/messages/inline-ack', { inline_ref }, member.token);
+  }
+  const read = await waitFor(async () => {
+    const current = await status();
+    return current.deliveries.every(delivery => delivery.status === 'acknowledged') && current;
+  }, 'acknowledgments after resuming');
+  assert.ok(read.deliveries.every(delivery => !('recipient_closed' in delivery)));
+});
+
 test('failed group uploads and invalid rosters create neither a group nor inbox mail', async t => {
   const [a, b] = await fixture(t);
   const { aToB } = await pair(a, b);

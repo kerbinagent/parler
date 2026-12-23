@@ -539,6 +539,30 @@ export class Store {
     if (group) return group;
     const row = this.findMessage(id, messageId); this.expireStatus(row); return this.receipt(row);
   }
+  recipientClosed(to) {
+    const { nodeId, sessionId } = address(to);
+    if (nodeId === this.nodeId) return this.findSession(sessionId)?.presence === 'closed';
+    const row = this.db.prepare('SELECT record FROM snapshots WHERE peer=?').get(nodeId);
+    return !!row && parse(row.record).sessions.some(record => record.address === to && record.presence === 'closed');
+  }
+  // Mail for a closed session waits for it to resume. Tell the sender, whose
+  // copy otherwise looks the same as one an open session has yet to read.
+  markClosedRecipients(result) {
+    const mark = delivery => ['queued', 'retry', 'persisted_remote'].includes(delivery.status) && delivery.to
+      && address(result.from).nodeId === this.nodeId && this.recipientClosed(delivery.to) ? { ...delivery, recipient_closed: true } : delivery;
+    return result.deliveries ? { ...result, deliveries: result.deliveries.map(mark) } : mark(result);
+  }
+  // Per-recipient outcomes of a group message sent from this host.
+  groupDeliveries(from, messageId) {
+    const { nodeId, sessionId } = address(from);
+    if (nodeId !== this.nodeId) return [];
+    // The outbox copy learns of a read at its next receipt poll, up to minutes
+    // later. A recipient on this host has the current status in its inbox copy.
+    const inbox = this.db.prepare("SELECT status FROM messages WHERE direction='inbox' AND sender=? AND id=?");
+    const live = this.groupOutboxRows(sessionId, messageId).map(row => (
+      { to: parse(row.envelope).to, status: inbox.get(from, row.id)?.status ?? row.status }));
+    return [...live, ...this.history.undelivered(from, messageId)];
+  }
   getReceipt(peerId, messageId) {
     identifier(peerId, 'peer id'); identifier(messageId, 'message id');
     const rows = this.db.prepare("SELECT * FROM messages WHERE direction='inbox' AND id=?").all(messageId).filter(row => address(row.sender).nodeId === peerId);
@@ -677,7 +701,6 @@ export class Store {
     const now = this.now();
     return this.db.prepare(`SELECT s.id AS session_id FROM sessions s
       WHERE s.client='codex' AND json_extract(s.record,'$.coordinator_role')='main'
-        AND json_extract(s.record,'$.presence')<>'closed'
         AND EXISTS (SELECT 1 FROM messages m WHERE m.owner=s.id AND m.direction='inbox'
           AND m.status='persisted_remote' AND m.inline_notified=0 AND m.expires>? AND (m.lease IS NULL OR m.lease<=?))
       ORDER BY s.id`).all(now, now);

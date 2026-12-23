@@ -1,7 +1,7 @@
 import {
   address, CONSOLE_OPERATOR_ID, fail, filename, groupAdmin, groupRoster, identifier, LIMITS, MAX_GROUP_RECORD_BYTES, MAX_SESSION_GROUPS, messageMentions,
 } from './common.mjs';
-import { ARCHIVED_SQL, bestStatusSql, directConversationId, groupConversationId } from './history.mjs';
+import { ARCHIVED_SQL, bestStatus, bestStatusSql, directConversationId, groupConversationId } from './history.mjs';
 
 export { directConversationId, groupConversationId };
 
@@ -423,6 +423,16 @@ export function createConversationView({
     };
   }
 
+  // A group message's status is its best copy's, so list each recipient's own
+  // outcome for messages sent from this host. A console operator reads in the
+  // console without acknowledging, so its copies always expire.
+  function withDeliveries(message) {
+    const deliveries = store.groupDeliveries(message.from, message.id)
+      .filter(({ to, status }) => status !== 'expired' || address(to).sessionId !== CONSOLE_OPERATOR_ID);
+    if (!deliveries.length) return message;
+    return { ...message, status: bestStatus([message.status, ...deliveries.map(({ status }) => status)]), deliveries };
+  }
+
   function localGroupPage(id, before) {
     return storedPage(groupConversationId(id), groupHistory.iterate(id), before);
   }
@@ -512,9 +522,10 @@ export function createConversationView({
       combined.set(JSON.stringify([entry.message.from, entry.message.id]), entry);
     }
     const entries = [...combined.values()].sort((a, b) => compareKeys(b.key, a.key));
+    const page = formatPage(entries, entries.length > PAGE_SIZE || local.hasOlder || pages.some(({ page }) => page?.hasOlder));
     const unavailable = pages.filter(({ page }) => !page).map(({ peer }) => peerLabel(peer.node_id) ?? peer.node_id);
     return {
-      ...formatPage(entries, entries.length > PAGE_SIZE || local.hasOlder || pages.some(({ page }) => page?.hasOlder)),
+      ...page, messages: page.messages.map(withDeliveries),
       ...(unavailable.length && { unavailable_hosts: unavailable.sort() }),
     };
   }
