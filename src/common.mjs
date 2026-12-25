@@ -15,14 +15,15 @@ export const LIMITS = Object.freeze({
   messageBytes: 32 * MiB,
   attachmentCount: 8,
   envelopeBytes: 64 * 1024,
-  hostBytes: 1024 * MiB,
-  sessionBytes: 256 * MiB,
   snapshotBytes: MiB,
   snapshotSessions: 256,
   sessionRecordBytes: 4096,
 });
 // Limits older releases wrote into config.json that no longer apply.
-export const RETIRED_LIMITS = Object.freeze(['retainedMessages']);
+export const RETIRED_LIMITS = Object.freeze(['retainedMessages', 'hostBytes', 'sessionBytes']);
+// Clearing attachments by age works in whole days.
+export const DAY_MS = 86400000;
+export const MAX_CLEAR_DAYS = 3650;
 export const DEFAULTS = Object.freeze({
   ttlSeconds: 86400,
   maxTtlSeconds: 7 * 86400,

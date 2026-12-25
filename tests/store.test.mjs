@@ -153,12 +153,12 @@ test('corrupt and missing attachments remain invisible and path traversal/symlin
   assert.equal(ctx.store.stats().messages, 0);
 });
 
-test('reservations enforce concurrent host/session quotas and logical dedup references', t => {
-  const ctx = setup(t, { limits: { hostBytes: 12, sessionBytes: 10 } }), a = session(ctx.store), b = session(ctx.store);
-  const r = ctx.store.reserveBytes(a.session_id, 8);
-  assert.throws(() => ctx.store.reserveBytes(a.session_id, 3), { code: 'QUOTA_EXCEEDED', retryable: true });
-  assert.throws(() => ctx.store.reserveBytes(b.session_id, 5), { code: 'QUOTA_EXCEEDED' });
-  ctx.store.releaseReservation(r);
+test('attachment storage has no quota and reservations settle with their message', t => {
+  const ctx = setup(t), a = session(ctx.store), b = session(ctx.store);
+  // Far more than the 256 MiB per session and 1 GiB per host allowed before.
+  const held = Array.from({ length: 40 }, () => ctx.store.reserveBytes(a.session_id, 32 * 1024 ** 2));
+  assert.equal(ctx.store.stats().reserved_bytes, 40 * 32 * 1024 ** 2);
+  for (const id of held) ctx.store.releaseReservation(id);
   const first = stage(ctx.store, '12345678'), e = envelope(ctx, a.address, b.address, [first.descriptor]);
   const reserve = ctx.store.reserveBytes(a.session_id, 8);
   ctx.store.putMessage({ direction: 'outbox', envelope: e, stagedAttachments: [first.staged], reservationId: reserve });
@@ -168,7 +168,78 @@ test('reservations enforce concurrent host/session quotas and logical dedup refe
   assert.equal(ctx.store.checkDuplicate('inbox', e).status, 'persisted_remote');
   assert.throws(() => ctx.store.checkDuplicate('inbox', { ...e, kind: 'error' }), { code: 'CONFLICT' });
   assert.equal(ctx.store.checkDuplicate('inbox', { ...e, id: randomUUID() }), null);
-  assert.throws(() => ctx.store.putMessage({ direction: 'inbox', envelope: { ...e, id: randomUUID() }, stagedAttachments: [ctx.store.attachment(a.session_id, e.id, first.descriptor.id)] }), { code: 'QUOTA_EXCEEDED' });
+});
+
+const DAY = 86400000;
+test('files outlive their messages until cleared by age, and mail in progress keeps its files', t => {
+  const ctx = setup(t), sender = session(ctx.store), recipient = session(ctx.store);
+  const send = (direction, text, fields) => {
+    const item = stage(ctx.store, text);
+    const e = envelope(ctx, direction === 'inbox' ? 'host-b/researcher' : sender.address, direction === 'inbox' ? recipient.address : 'host-b/researcher', [item.descriptor], fields);
+    ctx.store.putMessage({ direction, envelope: e, stagedAttachments: [item.staged] });
+    return { hash: item.descriptor.sha256, id: e.id, file: item.descriptor.id };
+  };
+  const old = send('inbox', 'old');
+  ctx.advance(20 * DAY); ctx.store.maintenance(); ctx.restart();
+  assert.equal(ctx.store.stats().messages, 0, 'The message itself is archived');
+  assert.equal(readFileSync(ctx.store.attachmentBlob(old.hash).path, 'utf8'), 'old', 'Its file stays through maintenance and restart');
+
+  const week = { expires_at: new Date(ctx.time + 6 * DAY).toISOString() };
+  const read = send('inbox', 'read', week), unread = send('inbox', 'unread!', week), queued = send('outbox', 'queued', week);
+  const token = ctx.store.receive(recipient.session_id).messages.find(message => message.id === read.id).delivery_token;
+  ctx.store.ack(recipient.session_id, read.id, token);
+  ctx.advance(3 * DAY);
+  const recent = send('inbox', 'recent');
+  assert.deepEqual(ctx.store.attachmentUsage(2), { files: 5, bytes: 26, auto_clear_days: null, clearable: { days: 2, files: 2, bytes: 7 } });
+  assert.deepEqual(ctx.store.clearAttachments(2), { files: 2, bytes: 7 });
+  for (const gone of [old, read]) assert.throws(() => ctx.store.attachmentBlob(gone.hash), { status: 404 });
+  for (const kept of [unread, queued, recent]) assert.ok(ctx.store.attachmentBlob(kept.hash));
+  assert.throws(() => ctx.store.attachment(recipient.session_id, read.id, read.file), { code: 'ATTACHMENT_CLEARED' });
+  assert.equal(ctx.store.messageStatus(recipient.session_id, read.id).attachments[0].filename, 'research.md');
+  ctx.restart();
+  assert.equal(ctx.store.attachmentUsage(2).files, 3, 'A restart does not list cleared files again');
+  // The same bytes can arrive again after they were cleared.
+  const again = send('inbox', 'old');
+  assert.equal(readFileSync(ctx.store.attachmentBlob(again.hash).path, 'utf8'), 'old');
+  for (const days of [0, -1, 1.5, '7', null, 3651, NaN]) assert.throws(() => ctx.store.clearAttachments(days), { code: 'INVALID_INPUT' });
+});
+
+test('automatic clearing is off by default, survives restart, and can be turned off', t => {
+  const ctx = setup(t), recipient = session(ctx.store);
+  const add = text => {
+    const item = stage(ctx.store, text), e = envelope(ctx, 'host-b/researcher', recipient.address, [item.descriptor]);
+    ctx.store.putMessage({ direction: 'inbox', envelope: e, stagedAttachments: [item.staged] });
+  };
+  add('one');
+  ctx.advance(400 * DAY); ctx.store.maintenance();
+  assert.equal(ctx.store.attachmentUsage(7).files, 1);
+  assert.throws(() => ctx.store.setAutoClearDays(0), { code: 'INVALID_INPUT' });
+  ctx.store.setAutoClearDays(5);
+  ctx.store.maintenance();
+  assert.equal(ctx.store.attachmentUsage(7).files, 0);
+  add('two');
+  ctx.restart();
+  assert.equal(ctx.store.attachmentUsage(7).auto_clear_days, 5);
+  ctx.advance(4 * DAY); ctx.store.maintenance();
+  assert.equal(ctx.store.attachmentUsage(7).files, 1);
+  ctx.advance(DAY); ctx.store.maintenance();
+  assert.equal(ctx.store.attachmentUsage(7).files, 0);
+  ctx.store.setAutoClearDays(null);
+  add('three');
+  ctx.advance(30 * DAY); ctx.store.maintenance();
+  assert.equal(ctx.store.attachmentUsage(7).files, 1);
+});
+
+test('upgrading lists the files that existing messages already hold', t => {
+  const ctx = setup(t), recipient = session(ctx.store);
+  const item = stage(ctx.store, 'report'), e = envelope(ctx, 'host-b/researcher', recipient.address, [item.descriptor]);
+  ctx.store.putMessage({ direction: 'inbox', envelope: e, stagedAttachments: [item.staged] });
+  ctx.store.db.exec('DROP TABLE attachment_files');
+  ctx.advance(3 * DAY);
+  ctx.restart();
+  assert.equal(readFileSync(ctx.store.attachmentBlob(item.descriptor.sha256).path, 'utf8'), 'report');
+  assert.equal(ctx.store.attachmentUsage(3).clearable.files, 1, 'Its age counts from the message, not the upgrade');
+  assert.equal(ctx.store.attachmentUsage(4).clearable.files, 0);
 });
 
 test('leases reissue after expiry, reject stale tokens, and acknowledgments persist through restart', t => {
@@ -189,7 +260,7 @@ test('leases reissue after expiry, reject stale tokens, and acknowledgments pers
   assert.equal(ctx.store.receive(recipient.session_id).messages.length, 0);
 });
 
-test('expiry and grace retention preserve historical bytes then reclaim them and reject retransmission', t => {
+test('expiry and grace retention end session access to a file and reject retransmission', t => {
   const ctx = setup(t, { timing: { retentionSeconds: 2 } }), recipient = session(ctx.store);
   const item = stage(ctx.store, 'report'), e = envelope(ctx, 'host-b/researcher', recipient.address, [item.descriptor]);
   ctx.store.putMessage({ direction: 'inbox', envelope: e, stagedAttachments: [item.staged] });
@@ -198,7 +269,7 @@ test('expiry and grace retention preserve historical bytes then reclaim them and
   assert.equal(ctx.store.receive(recipient.session_id).messages.length, 0);
   assert.equal(readFileSync(ctx.store.attachment(recipient.session_id, e.id, item.descriptor.id).path, 'utf8'), 'report');
   ctx.advance(2000); ctx.store.maintenance();
-  assert.equal(ctx.store.stats().blob_bytes, 0);
+  assert.equal(ctx.store.stats().blob_bytes, 6, 'The file stays on this host until the user clears it');
   assert.throws(() => ctx.store.attachment(recipient.session_id, e.id, item.descriptor.id), { status: 404 });
   // A retransmission is answered from the tombstone and stores nothing anew.
   assert.equal(ctx.store.putMessage({ direction: 'inbox', envelope: e }).status, 'expired');
@@ -292,7 +363,7 @@ test('leased work is not announced again until its lease expires; new turns reco
 });
 
 test('restart reclaims abandoned transfer reservations, staging and orphan blobs without losing committed files', t => {
-  const ctx = setup(t, { limits: { hostBytes: 16, sessionBytes: 16 } }), recipient = session(ctx.store);
+  const ctx = setup(t), recipient = session(ctx.store);
   const kept = stage(ctx.store, 'keep'), e = envelope(ctx, 'host-b/researcher', recipient.address, [kept.descriptor]);
   ctx.store.putMessage({ direction: 'inbox', envelope: e, stagedAttachments: [kept.staged] });
   ctx.store.reserveBytes(recipient.session_id, 12);
@@ -303,7 +374,6 @@ test('restart reclaims abandoned transfer reservations, staging and orphan blobs
   assert.equal(ctx.store.stats().blob_bytes, 4);
   assert.equal(readdirSync(ctx.store.stagingDir).length, 0);
   assert.equal(readFileSync(ctx.store.attachment(recipient.session_id, e.id, kept.descriptor.id).path, 'utf8'), 'keep');
-  assert.doesNotThrow(() => ctx.store.reserveBytes(recipient.session_id, 12));
 });
 
 test('receipt inquiry expires pending logical status without deleting active staging', t => {

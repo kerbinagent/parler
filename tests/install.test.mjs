@@ -86,9 +86,11 @@ test('configuration written by older releases drops retired limits', t => {
   const path = join(stateDir, 'config.json');
   const stored = JSON.parse(readFileSync(path, 'utf8'));
   stored.limits.retainedMessages = 10000;
+  stored.limits.hostBytes = 1024 ** 3;
+  stored.limits.sessionBytes = 256 * 1024 ** 2;
   writeFileSync(path, JSON.stringify(stored));
   const config = loadConfig(stateDir);
-  assert.equal('retainedMessages' in config.limits, false);
+  for (const key of ['retainedMessages', 'hostBytes', 'sessionBytes']) assert.equal(key in config.limits, false);
   saveConfig(stateDir, config);
   assert.equal('retainedMessages' in JSON.parse(readFileSync(path, 'utf8')).limits, false);
 });

@@ -58,11 +58,13 @@ function downloadName(name) {
 // names }), it also listens on this host's Tailscale address so a phone on the
 // same tailnet can open it. Each listener accepts only its own Host names, which
 // keeps DNS rebinding requests out, and only same-origin writes.
-export async function startWebConsole({ overview, conversation, joinGroup, removeMember, sendMessage, sendUpload, attachment, envelopeBytes = LIMITS.envelopeBytes, tailnet }) {
+export async function startWebConsole({ overview, conversation, joinGroup, removeMember, sendMessage, sendUpload, attachment, storage, clearStorage, setAutoClear, envelopeBytes = LIMITS.envelopeBytes, tailnet }) {
   const sessions = new Set();
   const writes = new Map([
     ['/api/groups/join', { handle: joinGroup, status: 200 }],
     ['/api/groups/remove', { handle: removeMember, status: 200 }],
+    ['/api/storage/clear', { handle: clearStorage, status: 200 }],
+    ['/api/storage/auto', { handle: setAutoClear, status: 200 }],
     ['/api/messages', { handle: sendMessage, status: 201 }],
   ]);
   let token = freshSecret(), tokenKey = secretKey(token);
@@ -140,6 +142,11 @@ export async function startWebConsole({ overview, conversation, joinGroup, remov
       if (method === 'GET' && route === '/api/overview') {
         authenticate(request);
         json(response, 200, await overview());
+        return;
+      }
+      if (method === 'GET' && route === '/api/storage' && storage) {
+        authenticate(request);
+        json(response, 200, await storage(Number(target.searchParams.get('days') ?? 7)));
         return;
       }
       const blob = /^\/api\/attachments\/([a-f0-9]{64})$/.exec(route);

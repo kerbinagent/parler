@@ -50,7 +50,11 @@ function json(response, status, value) {
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
   response.end(JSON.stringify(value));
 }
-function errorResponse(response, error) {
+// Attachment storage has no quota, so a full disk is the only storage limit.
+const diskFull = error => ['ENOSPC', 'EDQUOT'].includes(error?.code)
+  ? new AppError('STORAGE_UNAVAILABLE', 'This host has no free disk space for the message', 507, true) : error;
+function errorResponse(response, cause) {
+  const error = diskFull(cause);
   const known = error instanceof AppError;
   json(response, known ? error.status : 500, { error: {
     code: known ? error.code : 'INTERNAL_ERROR',
@@ -430,7 +434,7 @@ export async function startDaemon({
       const id = reservationId ?? error.reservationId;
       if (id) { activeUploads.delete(id); store.releaseReservation(id); }
       for (const item of upload?.stagedAttachments ?? []) await fs.rm(item.path, { force: true }).catch(() => {});
-      throw error;
+      throw diskFull(error);
     }
     await commitUpload({ ...upload, envelope, roster }, 'outbox', session);
     return consoleReceipt(session, envelope, roster);
@@ -438,6 +442,17 @@ export async function startDaemon({
 
   function consoleAttachment(hash) {
     return store.attachmentBlob(hash);
+  }
+
+  function consoleClear(input) {
+    if (!input || typeof input !== 'object' || Object.keys(input).join() !== 'older_than_days') fail('INVALID_INPUT', 'Provide the age in days');
+    return store.clearAttachments(input.older_than_days);
+  }
+
+  function consoleAutoClear(input) {
+    if (!input || typeof input !== 'object' || Object.keys(input).join() !== 'auto_clear_days') fail('INVALID_INPUT', 'Provide the age in days, or null to turn this off');
+    store.setAutoClearDays(input.auto_clear_days);
+    return { auto_clear_days: store.autoClearDays() };
   }
 
   function discoverySnapshot(peer, maxBytes = config.limits.snapshotBytes) {
@@ -850,7 +865,9 @@ export async function startDaemon({
     });
     webConsole = await startWebConsole({ overview: () => view.overview(consoleOperator()),
       conversation: view.conversation, joinGroup: joinConsoleGroup, removeMember: removeConsoleMember, sendMessage: sendConsoleMessage,
-      sendUpload: sendConsoleUpload, attachment: consoleAttachment, envelopeBytes: config.limits.envelopeBytes, tailnet: consoleTailnet,
+      sendUpload: sendConsoleUpload, attachment: consoleAttachment,
+      storage: days => store.attachmentUsage(days), clearStorage: consoleClear, setAutoClear: consoleAutoClear,
+      envelopeBytes: config.limits.envelopeBytes, tailnet: consoleTailnet,
     });
     if (codexWake) wakeWorker = createCodexWakeWorker({ stateDir, store, command: codexCommand });
     network = https.createServer({ key: readFileSync(join(stateDir, 'private.key')), cert: info.certificate, minVersion: 'TLSv1.2', maxHeaderSize: 16384 }, networkHandler);

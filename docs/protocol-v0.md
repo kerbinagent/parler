@@ -160,7 +160,7 @@ The milestones below have implementations and automated coverage using local dae
 
 Meaningful acceptance checks include lost HTTP responses after persistence, duplicate retransmission, receiver restart, expired leases, sender spoofing, cross-session access denial, and a complete request/result exchange. Verify direct private routing with packet capture, successful transport while daemon internet access is blocked, and local queueing when the private route fails. A deployment claiming strict-local tailnet operation would also need proof that no message is sent through DERP during startup or after direct connectivity fails; explicit Tailscale mode does not make that claim.
 
-Attachment acceptance checks additionally cover sender source-file removal after queueing, truncated/corrupt transfers, lost receipts, atomic message visibility, quota exhaustion, export path/overwrite rejection, session access isolation, retention, and crash recovery. See [attachment delivery](attachments-v0.md) for the detailed contract.
+Attachment acceptance checks additionally cover sender source-file removal after queueing, truncated/corrupt transfers, lost receipts, atomic message visibility, disk exhaustion, export path/overwrite rejection, session access isolation, retention, and crash recovery. See [attachment delivery](attachments-v0.md) for the detailed contract.
 
 Discovery acceptance checks cover multiple matching titles, title changes with stable addresses, stale host/session data, reordered announcements, visibility filtering, false owner claims, and daemon restart. See [session discovery](discovery-v0.md).
 

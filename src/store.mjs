@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { mkdirSync, chmodSync, lstatSync, realpathSync, openSync, closeSync, readSync, fsyncSync, renameSync, unlinkSync, readdirSync, constants } from 'node:fs';
 import { resolve, join, dirname } from 'node:path';
-import { LIMITS, DEFAULTS, PROTOCOL, INTEGRATED_CLIENTS, MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, CONSOLE_OPERATOR_ID, fail, identifier, address, groupId, groupRoster, sessionPatch, validateEnvelope, validateAdmissionTime, canonicalJson, cleanText } from './common.mjs';
+import { LIMITS, DEFAULTS, DAY_MS, MAX_CLEAR_DAYS, PROTOCOL, INTEGRATED_CLIENTS, MAX_GROUP_MEMBERS, MAX_SESSION_GROUPS, CONSOLE_OPERATOR_ID, fail, identifier, address, groupId, groupRoster, sessionPatch, validateEnvelope, validateAdmissionTime, canonicalJson, cleanText } from './common.mjs';
 import { createHistory } from './history.mjs';
 import { CODEX_HOOK_MAIL_BYTES, CODEX_NOTICE_COUNT, CODEX_WAKE_MAIL_BYTES, INLINE_REF, codexMailJson, codexMailRecord } from './codex-inbox.mjs';
 
@@ -10,6 +10,14 @@ const iso = value => new Date(value).toISOString();
 const secret = () => randomBytes(32).toString('base64url');
 const json = value => JSON.stringify(value);
 const parse = value => JSON.parse(value);
+const AUTO_CLEAR_KEY = 'attachment_clear_days', AUTO_CLEAR_INTERVAL_MS = 3600000;
+// Files that undelivered or unread mail still needs are never cleared.
+const FILE_IN_USE = `EXISTS (SELECT 1 FROM attachments a JOIN messages m ON m.key=a.message_key WHERE a.hash=f.hash AND m.expires>?
+    AND ((m.direction='outbox' AND m.status IN ('queued','retry')) OR (m.direction='inbox' AND m.status='persisted_remote')))`;
+const clearDays = value => {
+  if (!Number.isInteger(value) || value < 1 || value > MAX_CLEAR_DAYS) fail('INVALID_INPUT', `Choose an age from 1 to ${MAX_CLEAR_DAYS} days`);
+  return value;
+};
 const emptyNotice = () => ({ message_ids: [], attachment_count: 0 });
 const clients = [...INTEGRATED_CLIENTS, 'other', 'human'];
 const legacyAdapters = new Set(['agy', 'human']);
@@ -41,6 +49,8 @@ function verifyFile(path, descriptor) {
 
 export class Store {
   #codexClaims = new Map();
+  #sweepBlobs = true;
+  #lastAutoClear = -Infinity;
 
   constructor({ stateDir, nodeId, limits = LIMITS, timing = DEFAULTS, now = () => Date.now() }) {
     this.stateDir = resolve(stateDir);
@@ -68,6 +78,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS attachments (message_key TEXT NOT NULL REFERENCES messages(key) ON DELETE CASCADE, id TEXT NOT NULL, hash TEXT NOT NULL, bytes INTEGER NOT NULL, descriptor TEXT NOT NULL, PRIMARY KEY(message_key,id));
       CREATE TABLE IF NOT EXISTS tombstones (key TEXT PRIMARY KEY, id TEXT NOT NULL, sender TEXT NOT NULL, digest TEXT NOT NULL, receipt TEXT NOT NULL, until_at INTEGER NOT NULL);`);
     this.history = createHistory(this.db, this.nodeId);
+    this.createFileDirectory();
     if (!this.db.prepare('PRAGMA table_info(reservations)').all().some(column => column.name === 'host_bytes')) this.db.exec('ALTER TABLE reservations ADD COLUMN host_bytes INTEGER NOT NULL DEFAULT 0; UPDATE reservations SET host_bytes=bytes');
     const messageColumns = this.db.prepare('PRAGMA table_info(messages)').all().map(column => column.name);
     for (const field of ['wake_notified', 'inline_notified']) {
@@ -285,6 +296,52 @@ export class Store {
     if (!result.changes) fail('NOT_FOUND', 'Group not found for this session', 404);
     return { id, forgotten: true };
   }
+  // Attachment bytes outlive the queue row that brought them: each stored file
+  // stays, whatever happens to its messages, until the user clears it.
+  createFileDirectory() {
+    this.db.exec('CREATE INDEX IF NOT EXISTS attachment_hash ON attachments(hash)');
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachment_files'").get()) return;
+    this.transaction(() => {
+      this.db.exec(`CREATE TABLE attachment_files (hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, filename TEXT NOT NULL, media_type TEXT NOT NULL, last_used INTEGER NOT NULL)`);
+      const rows = this.db.prepare(`SELECT a.descriptor, json_extract(m.envelope,'$.created_at') AS created_at FROM attachments a JOIN messages m ON m.key=a.message_key`).all();
+      for (const row of rows) this.rememberFile(parse(row.descriptor), Date.parse(row.created_at));
+    });
+  }
+  rememberFile(item, usedAt) {
+    this.db.prepare(`INSERT INTO attachment_files(hash,bytes,filename,media_type,last_used) VALUES (?,?,?,?,?)
+      ON CONFLICT(hash) DO UPDATE SET last_used=max(last_used,excluded.last_used)`).run(item.sha256, item.size_bytes, item.filename, item.media_type, usedAt);
+  }
+  autoClearDays() {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key=?').get(AUTO_CLEAR_KEY);
+    return row ? Number(row.value) : null;
+  }
+  setAutoClearDays(days) {
+    if (days === null) this.db.prepare('DELETE FROM meta WHERE key=?').run(AUTO_CLEAR_KEY);
+    else this.db.prepare('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)').run(AUTO_CLEAR_KEY, String(clearDays(days)));
+    this.#lastAutoClear = -Infinity;
+  }
+  clearableFiles(days) {
+    const now = this.now();
+    return this.db.prepare(`SELECT f.hash,f.bytes FROM attachment_files f WHERE f.last_used<=? AND NOT ${FILE_IN_USE}`).all(now - clearDays(days) * DAY_MS, now);
+  }
+  attachmentUsage(days) {
+    const sum = rows => ({ files: rows.length, bytes: rows.reduce((total, row) => total + row.bytes, 0) });
+    return { ...sum(this.db.prepare('SELECT bytes FROM attachment_files').all()), auto_clear_days: this.autoClearDays(), clearable: { days, ...sum(this.clearableFiles(days)) } };
+  }
+  // Remove stored files last used at least this many days ago. Messages keep the
+  // file's name and size. The records go first, so a crash in between leaves
+  // only unlisted files, which the next startup sweeps.
+  clearAttachments(days) {
+    const rows = this.transaction(() => {
+      const found = this.clearableFiles(days), remove = this.db.prepare('DELETE FROM attachment_files WHERE hash=?');
+      for (const row of found) remove.run(row.hash);
+      return found;
+    });
+    for (const row of rows) {
+      try { unlinkSync(join(this.blobDir, row.hash)); } catch (error) { if (error.code !== 'ENOENT') this.#sweepBlobs = true; }
+    }
+    return { files: rows.length, bytes: rows.reduce((total, row) => total + row.bytes, 0) };
+  }
   hostBytes() {
     let bytes = 0;
     for (const name of readdirSync(this.blobDir)) { const stat = lstatSync(join(this.blobDir, name)); if (stat.isFile() && !stat.isSymbolicLink()) bytes += stat.size; }
@@ -297,12 +354,9 @@ export class Store {
       fail('LIMIT_EXCEEDED', 'Invalid transfer reservation size', 413);
     }
     const logicalBytes = total * copies;
-    return this.transaction(() => {
-      const all = this.db.prepare('SELECT coalesce(sum(host_bytes),0) AS n FROM reservations').get().n;
-      const own = this.db.prepare('SELECT coalesce(sum(bytes),0) AS n FROM reservations WHERE session=?').get(id).n;
-      if (this.hostBytes() + all + physicalBytes > this.limits.hostBytes || this.sessionBytes(id) + own + logicalBytes > this.limits.sessionBytes) fail('QUOTA_EXCEEDED', 'Attachment storage quota exhausted', 507, true);
-      const reservation = randomUUID(); this.db.prepare('INSERT INTO reservations(id,session,bytes,host_bytes,created) VALUES (?,?,?,?,?)').run(reservation, id, logicalBytes, physicalBytes, this.now()); return reservation;
-    });
+    const reservation = randomUUID();
+    this.db.prepare('INSERT INTO reservations(id,session,bytes,host_bytes,created) VALUES (?,?,?,?,?)').run(reservation, id, logicalBytes, physicalBytes, this.now());
+    return reservation;
   }
   releaseReservation(id) { if (id !== undefined) this.db.prepare('DELETE FROM reservations WHERE id=?').run(identifier(id, 'reservation id')); }
   messageKey(direction, envelope) { return `${direction}:${envelope.from}:${envelope.id}`; }
@@ -383,7 +437,7 @@ export class Store {
       if (!reserved || reserved.session !== owner.session_id || reserved.bytes !== total * envelopes.length) fail('INVALID_RESERVATION', 'Invalid attachment reservation');
       return this.transaction(() => {
         if (direction === 'inbox' && first.group && first.group.version !== 1) this.rememberGroup(owner.session_id, first.group);
-        for (const item of stagedAttachments) this.promote(item);
+        for (const item of stagedAttachments) { this.promote(item); this.rememberFile(item, this.now()); }
         const insertMessage = this.db.prepare('INSERT INTO messages(key,id,sender,owner,direction,envelope,digest,status,expires,retain,next_attempt) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
         const insertAttachment = this.db.prepare('INSERT INTO attachments(message_key,id,hash,bytes,descriptor) VALUES (?,?,?,?,?)');
         const selectMessage = this.db.prepare('SELECT * FROM messages WHERE key=?');
@@ -399,6 +453,8 @@ export class Store {
         return receipts;
       });
     } catch (error) {
+      // A rolled-back commit can leave promoted files that no record lists.
+      this.#sweepBlobs = true;
       if (ownReservation) this.releaseReservation(reservationId);
       if (['ENOSPC', 'EDQUOT', 'EIO'].includes(error.code) || error.errcode === 13) fail('STORAGE_UNAVAILABLE', 'Unable to durably store message bytes', 507, true);
       throw error;
@@ -579,17 +635,16 @@ export class Store {
     this.expireStatus(row);
     return this.receipt(row);
   }
-  // Retained attachment bytes are content-addressed; the console operator can
-  // already read every local conversation, so it may fetch any live blob.
+  // Stored files are content-addressed; the console operator can already read
+  // every local conversation, so it may fetch any file still on this host.
   attachmentBlob(hash) {
     if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) fail('INVALID_INPUT', 'Invalid attachment hash');
-    const row = this.db.prepare('SELECT a.descriptor FROM attachments a JOIN messages m ON m.key=a.message_key WHERE a.hash=? AND m.retain>? LIMIT 1').get(hash, this.now());
-    if (!row) fail('NOT_FOUND', 'Attachment not found or retention ended', 404);
+    const row = this.db.prepare('SELECT filename,media_type FROM attachment_files WHERE hash=?').get(hash);
+    if (!row) fail('NOT_FOUND', 'Attachment is not stored on this host', 404);
     const path = join(this.blobDir, hash);
     const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.isSymbolicLink()) fail('NOT_FOUND', 'Attachment not found or retention ended', 404);
-    const descriptor = parse(row.descriptor);
-    return { path, filename: descriptor.filename, media_type: descriptor.media_type, size_bytes: stat.size };
+    if (!stat?.isFile() || stat.isSymbolicLink()) fail('NOT_FOUND', 'Attachment is not stored on this host', 404);
+    return { path, filename: row.filename, media_type: row.media_type, size_bytes: stat.size };
   }
   attachment(id, messageId, attachmentId) {
     identifier(messageId, 'message id');
@@ -598,6 +653,7 @@ export class Store {
     const item = this.db.prepare('SELECT descriptor FROM attachments WHERE message_key=? AND id=?').get(row.key, attachmentId);
     if (!item || row.retain <= this.now()) fail('NOT_FOUND', 'Attachment not found or retention ended', 404);
     const descriptor = parse(item.descriptor), path = join(this.blobDir, descriptor.sha256);
+    if (!lstatSync(path, { throwIfNoEntry: false })) fail('ATTACHMENT_CLEARED', 'The user cleared this attachment from this host', 410);
     const fd = verifyFile(path, descriptor); closeSync(fd);
     return { ...descriptor, path, retain_until: iso(row.retain) };
   }
@@ -755,10 +811,19 @@ export class Store {
       this.db.prepare('DELETE FROM tombstones WHERE until_at<=?').run(timestamp);
       return rows.length;
     });
-    const live = new Set(this.db.prepare('SELECT DISTINCT hash FROM attachments').all().map(row => row.hash));
     let blobs = 0, staging = 0;
-    for (const name of readdirSync(this.blobDir)) {
-      if (!live.has(name)) { unlinkSync(join(this.blobDir, name)); blobs++; }
+    const days = this.autoClearDays();
+    if (days !== null && timestamp - this.#lastAutoClear >= AUTO_CLEAR_INTERVAL_MS) {
+      this.#lastAutoClear = timestamp;
+      blobs += this.clearAttachments(days).files;
+    }
+    // Unlisted files come only from a crash or a failed commit.
+    if (this.#sweepBlobs) {
+      this.#sweepBlobs = false;
+      const listed = new Set(this.db.prepare('SELECT hash FROM attachment_files').all().map(row => row.hash));
+      for (const name of readdirSync(this.blobDir)) {
+        if (!listed.has(name)) { unlinkSync(join(this.blobDir, name)); blobs++; }
+      }
     }
     for (const name of readdirSync(this.stagingDir)) {
       const path = join(this.stagingDir, name), stat = lstatSync(path);

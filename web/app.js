@@ -154,7 +154,7 @@ function clearDraftFiles(draft) {
   draft.files = [];
 }
 
-async function downloadAttachment(hash, name) {
+async function downloadAttachment(hash, name, card) {
   try {
     const link = document.createElement('a');
     link.href = await attachmentUrl(hash);
@@ -162,7 +162,11 @@ async function downloadAttachment(hash, name) {
     document.body.append(link);
     link.click();
     link.remove();
-  } catch { /* The file left retention or lives only on a paired host. */ }
+  } catch (error) {
+    // The file was cleared, or it is stored only on a paired computer.
+    const caption = card?.querySelector('.attachment-size');
+    if (caption) caption.textContent = error.status === 404 ? 'Not on this computer' : 'Could not download. Try again.';
+  }
 }
 
 let lightbox;
@@ -213,6 +217,16 @@ function closeDialog() {
   dialog = undefined;
   element.remove();
   if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
+}
+
+function trapFocus(panel) {
+  panel.addEventListener('keydown', event => {
+    if (event.key !== 'Tab') return;
+    const focusable = [...panel.querySelectorAll('input:not(:disabled), button:not(:disabled)')].filter(item => item.offsetParent);
+    const first = focusable[0], last = focusable.at(-1);
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  });
 }
 
 function lastSeen(session) {
@@ -309,6 +323,7 @@ function openRemoval(chat, member, returnFocus) {
   const actions = node('div', 'dialog-actions');
   const cancel = node('button', 'button button-text', 'Cancel');
   cancel.type = 'button';
+  cancel.dataset.dismiss = '';
   const confirmLabel = warning ? 'Remove anyway' : 'Remove';
   const confirm = node('button', 'button button-danger', confirmLabel);
   confirm.type = 'button';
@@ -354,17 +369,181 @@ function openRemoval(chat, member, returnFocus) {
   });
   cancel.addEventListener('click', closeDialog);
   confirm.addEventListener('click', () => void submit());
-  panel.addEventListener('keydown', event => {
-    if (event.key !== 'Tab') return;
-    const focusable = [...panel.querySelectorAll('input:not(:disabled), button:not(:disabled)')];
-    const first = focusable[0], last = focusable.at(-1);
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
-  });
+  trapFocus(panel);
   document.body.append(element);
   dialog = { element, returnFocus };
   const firstChoice = picker?.querySelector('input:checked') ?? picker?.querySelector('input:not(:disabled)');
   (firstChoice ?? (warning || confirm.disabled ? cancel : confirm)).focus();
+}
+
+const fileCount = count => count.toLocaleString() + (count === 1 ? ' file' : ' files');
+const dayCount = count => count === 1 ? '1 day' : count.toLocaleString() + ' days';
+
+// Settings for this computer's daemon. Clearing files can't be undone, so both
+// clearing now and turning on automatic clearing ask first when files would go.
+function openSettings(returnFocus) {
+  closeDialog();
+  const epoch = state.epoch;
+  const element = node('div', 'dialog-backdrop');
+  const panel = node('div', 'dialog');
+  panel.setAttribute('role', 'dialog');
+  panel.setAttribute('aria-modal', 'true');
+  panel.setAttribute('aria-labelledby', 'dialog-title');
+  const heading = node('div', 'dialog-heading');
+  const title = node('h2', '', 'Settings');
+  title.id = 'dialog-title';
+  heading.append(title);
+  const section = node('h3', 'settings-section', 'Attachments');
+  const usage = node('p', 'dialog-body', 'Checking storage\u2026');
+  const ageRow = node('label', 'settings-row');
+  const days = node('input', 'settings-days');
+  days.type = 'number';
+  days.min = '1';
+  days.max = '3650';
+  days.step = '1';
+  days.required = true;
+  days.value = '7';
+  days.inputMode = 'numeric';
+  ageRow.append(node('span', '', 'Clear files older than'), days, node('span', '', 'days'));
+  const autoRow = node('label', 'settings-row settings-check');
+  const auto = node('input');
+  auto.type = 'checkbox';
+  autoRow.append(auto, node('span', '', 'Keep clearing automatically'));
+  const preview = node('p', 'settings-note');
+  preview.setAttribute('role', 'status');
+  const failure = node('p', 'dialog-error');
+  failure.setAttribute('role', 'alert');
+  failure.hidden = true;
+  const actions = node('div', 'dialog-actions');
+  const dismiss = node('button', 'button button-text', 'Close');
+  dismiss.type = 'button';
+  dismiss.dataset.dismiss = '';
+  const act = node('button', 'button button-danger', 'Clear files');
+  act.type = 'button';
+  actions.append(dismiss, act);
+  panel.append(heading, section, usage, ageRow, autoRow, preview, failure, actions);
+  element.append(panel);
+
+  let storage, pending = '', busy = false, note = '', lookup = 0;
+  const current = () => epoch === state.epoch && dialog?.element === element;
+  const age = () => days.validity.valid ? days.valueAsNumber : null;
+  // With automatic clearing on, a new age is a new setting to save.
+  const unsaved = () => !pending && auto.checked && matches() && age() !== storage.auto_clear_days;
+  const matches = () => storage && storage.clearable.days === age();
+
+  function render() {
+    const ready = matches(), clearable = ready ? storage.clearable : null;
+    if (storage) {
+      usage.textContent = storage.files
+        ? `${fileCount(storage.files)} (${sizeLabel(storage.bytes)}) stored on this computer. There is no size limit.`
+        : 'No files stored on this computer. There is no size limit.';
+    }
+    days.disabled = busy || !!pending || !storage;
+    auto.disabled = busy || !!pending || !ready;
+    dismiss.disabled = busy;
+    dismiss.textContent = pending ? 'Cancel' : 'Close';
+    act.disabled = busy || !(clearable?.files || unsaved());
+    act.textContent = busy ? 'Working\u2026' : pending ? (clearable ? 'Delete ' + fileCount(clearable.files) : 'Delete')
+      : unsaved() ? 'Save' : clearable?.files ? 'Clear ' + fileCount(clearable.files) : 'Clear files';
+    preview.dataset.confirm = String(!!pending);
+    if (pending) {
+      preview.textContent = `This permanently deletes ${fileCount(clearable.files)} (${sizeLabel(clearable.bytes)}) from this computer`
+        + (pending === 'auto' ? `, then keeps deleting files once they are ${dayCount(clearable.days)} old.` : '.')
+        + ' Messages stay in the chat.';
+    } else if (age() === null) preview.textContent = 'Enter a number of days from 1 to 3,650.';
+    else if (note) preview.textContent = note;
+    else if (clearable) {
+      preview.textContent = (clearable.files
+        ? `${fileCount(clearable.files)} (${sizeLabel(clearable.bytes)}) can be cleared.`
+        : `No files older than ${dayCount(clearable.days)} can be cleared.`)
+        + ' Files in messages that are still waiting to be delivered or read are kept.';
+    } else preview.textContent = '';
+  }
+
+  function failed(error, text) {
+    if (!current()) return;
+    if (error.status === 401) { lock('Your browser session ended. Sign in with the reusable code.'); return; }
+    failure.textContent = text;
+    failure.hidden = false;
+  }
+
+  async function load(first = false) {
+    const wanted = first ? 7 : age(), id = ++lookup;
+    if (wanted === null) return;
+    try {
+      let result = await request('/api/storage?days=' + wanted);
+      if (first && result.auto_clear_days && result.auto_clear_days !== wanted) {
+        result = await request('/api/storage?days=' + result.auto_clear_days);
+      }
+      if (!current() || id !== lookup) return;
+      storage = result;
+      if (first) {
+        days.value = String(result.clearable.days);
+        auto.checked = result.auto_clear_days !== null;
+      }
+      failure.hidden = true;
+    } catch (error) { if (id === lookup) failed(error, 'Could not check storage. Close this and try again.'); }
+    if (current()) render();
+  }
+
+  async function apply(kind) {
+    busy = true;
+    failure.hidden = true;
+    render();
+    try {
+      const chosen = age();
+      if (kind !== 'clear') await request('/api/storage/auto', { method: 'POST', body: { auto_clear_days: kind === 'auto' ? chosen : null } });
+      const cleared = kind === 'off' ? null : await request('/api/storage/clear', { method: 'POST', body: { older_than_days: chosen } });
+      note = kind === 'off' ? 'Automatic clearing is off. Files are kept until you clear them.'
+        : (cleared.files ? `Cleared ${fileCount(cleared.files)} (${sizeLabel(cleared.bytes)}).` : '')
+          + (kind === 'auto' ? ` Files will be cleared once they are ${dayCount(chosen)} old.` : '');
+    } catch (error) { failed(error, 'That did not finish. Try again.'); }
+    if (!current()) return;
+    busy = false;
+    pending = '';
+    await load();
+    if (!current()) return;
+    auto.checked = storage.auto_clear_days !== null;
+    render();
+    dismiss.focus();
+  }
+
+  // Ask first when files would be deleted right away.
+  function choose(kind) {
+    if (!matches()) return;
+    note = '';
+    if (storage.clearable.files) { pending = kind; render(); dismiss.focus(); }
+    else if (kind === 'auto') void apply(kind);
+  }
+
+  function back() {
+    if (busy) return;
+    if (!pending) { closeDialog(); return; }
+    pending = '';
+    auto.checked = storage.auto_clear_days !== null;
+    if (auto.checked && age() !== storage.auto_clear_days) {
+      days.value = String(storage.auto_clear_days);
+      void load();
+    }
+    render();
+    act.focus();
+  }
+
+  days.addEventListener('input', () => { note = ''; render(); void load(); });
+  auto.addEventListener('change', () => { if (auto.checked) choose('auto'); else void apply('off'); });
+  act.addEventListener('click', event => {
+    // The second half of a double click must not confirm a deletion.
+    if (event.detail > 1) return;
+    if (pending) void apply(pending); else choose(unsaved() ? 'auto' : 'clear');
+  });
+  dismiss.addEventListener('click', back);
+  element.addEventListener('click', event => { if (event.target === element) back(); });
+  trapFocus(panel);
+  document.body.append(element);
+  dialog = { element, returnFocus };
+  render();
+  dismiss.focus();
+  void load(true);
 }
 
 function lock(message) {
@@ -1236,7 +1415,7 @@ function sendError(error, action) {
     return '';
   }
   if (error.status === 413) return 'This message or its files are too large. Remove something and try again.';
-  if (error.status === 507) return 'This host is out of attachment storage. Try again later.';
+  if (error.status === 507) return 'This computer\u2019s disk is full. Clear old attachments in Settings or free up space, then try again.';
   if (error.status === 403) return action === 'join'
     ? 'Your human session needs an invitation to this group.'
     : 'Your human session cannot post to this conversation.';
@@ -1359,6 +1538,7 @@ function sizeLabel(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return '';
   if (bytes < 1024) return bytes + ' B';
   if (bytes < 1024 ** 2) return (bytes / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' KB';
+  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' GB';
   return (bytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' MB';
 }
 
@@ -1978,6 +2158,10 @@ get('login-form').addEventListener('submit', event => {
   void signIn(token);
 });
 
+get('open-settings').addEventListener('click', () => {
+  setMenu(false);
+  openSettings(get('menu-toggle'));
+});
 get('logout').addEventListener('click', async () => {
   const token = state.token;
   lock(signInInstructions);
@@ -2138,7 +2322,7 @@ compact.addEventListener('change', () => {
 historyContent.addEventListener('click', event => {
   const button = event.target.closest('button');
   if (button?.dataset.photo) void openLightbox(button.dataset.photo, button.dataset.filename, button);
-  else if (button?.dataset.download) void downloadAttachment(button.dataset.download, button.dataset.filename);
+  else if (button?.dataset.download) void downloadAttachment(button.dataset.download, button.dataset.filename, button);
   else if (button?.dataset.profile) openProfile(button.dataset.profile);
   else if (button?.id === 'load-earlier') void loadEarlier(state.thread);
 });
@@ -2163,7 +2347,7 @@ get('jump-latest').addEventListener('click', () => {
 document.addEventListener('keydown', event => {
   if (!state.overview) return;
   if (event.key === 'Escape' && dialog) {
-    if (!dialog.element.querySelector('button:disabled')) closeDialog();
+    if (!dialog.element.querySelector('[data-dismiss]:disabled')) closeDialog();
     return;
   }
   if (event.key === 'Escape' && lightbox) {

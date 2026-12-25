@@ -52,10 +52,9 @@ Default configurable limits:
 | Combined attachment bytes in one message | 32 MiB |
 | Attachment count per message | 8 |
 | Message envelope, including attachment metadata | 64 KiB |
-| Host attachment store, including reserved/staging bytes | 1 GiB |
-| Retained attachment references per local session | 256 MiB |
+| Stored attachments per host or session | Unlimited |
 
-The host cap accounts for physical blob and staging storage, including concurrent capacity reservations. The session cap accounts for logical attachment bytes across that session's retained incoming/outgoing messages; physical deduplication must not bypass it. Exported workspace copies are outside daemon storage and quotas. Advertise effective transfer limits in `/v0/info`; expose local storage usage through the CLI. Reject unsupported attachments or exceeded limits before admission. Never silently omit an attachment and deliver only the result text.
+Attachment storage has no quota; free disk space is the only limit. Exported workspace copies are outside daemon storage. Advertise effective transfer limits in `/v0/info`; expose local storage usage through the CLI. Reject unsupported attachments or exceeded transfer limits before admission. Never silently omit an attachment and deliver only the result text.
 
 ## CLI workflow and local ownership
 
@@ -87,7 +86,7 @@ Use the existing authenticated `POST /v0/messages` endpoint. Without attachments
 
 Sender steps: stream staged attachment copies to their final blob locations, sync them durably, then commit the manifest/outbox reference in SQLite. Return `queued` only after those steps succeed. A crash can leave an unreferenced blob, which garbage collection may remove; it must never leave a deliverable message referring to missing bytes.
 
-Recipient steps: reserve quota, stream incoming bytes into private staging, enforce limits while reading, and verify every size/hash. Move complete blobs into durable storage and sync them before committing one transaction containing the inbox message and all attachment references. Only after that commit may the message be received, announced by a hook, or given a durable network receipt. Interrupted transfers and failed verification remain invisible to the agent. All bytes and metadata use the configured private endpoint policy. Private mode has no cloud fallback; explicit Tailscale mode permits encrypted relay fallback.
+Recipient steps: record the transfer, stream incoming bytes into private staging, enforce limits while reading, and verify every size/hash. Move complete blobs into durable storage and sync them before committing one transaction containing the inbox message and all attachment references. Only after that commit may the message be received, announced by a hook, or given a durable network receipt. Interrupted transfers and failed verification remain invisible to the agent. All bytes and metadata use the configured private endpoint policy. Private mode has no cloud fallback; explicit Tailscale mode permits encrypted relay fallback.
 
 An HTTP timeout after recipient commit is uncertain delivery. Retry the same immutable message ID and manifest. The recipient deduplicates by authenticated sender and message ID, returns its existing durable receipt for an identical message, and rejects conflicting content. The equality check includes all attachment metadata and byte hashes. Same-host delivery applies the same visibility and authorization contract while avoiding network transfer.
 
@@ -97,11 +96,11 @@ Version 0 retries the complete transfer; it does not need chunk-resume complexit
 
 `queued` means the sender daemon owns complete local copies. `persisted_remote` means the recipient owns a verified, durable message plus all attachments. `acknowledged` means the recipient session handled the message; exporting an attachment alone does not acknowledge it. Research completion is represented by the correlated result message, independently of acknowledgment. Receipt/status reports include committed attachment IDs and expose per-message retention information.
 
-Default policy: keep blobs referenced by queued or pending messages until acknowledgment or message expiry. Then retain the message and its attachment references for 7 additional days, separately on each host; return the effective retention deadline through the CLI. An expired message is no longer presented as new work, but an authorized historical read/export remains possible during retention. An acknowledgment does not immediately delete the daemon's only copy. Exported workspace files are not removed by daemon garbage collection.
+Sessions can export an attachment until its message's retention deadline: 7 days after acknowledgment or message expiry, separately on each host. The CLI returns the effective deadline. An expired message is no longer presented as new work, but an authorized historical read/export remains possible during retention. Exported workspace files are not removed by the daemon.
 
-After the retention deadline, remove references and reclaim blobs only when no retained message or active transfer/export references them. Delete abandoned staging files after a bounded recovery window, accounting for live transfers. Garbage collection and concurrent transfers require atomic reference/lease bookkeeping. Deduplication tombstones can outlive blob retention; reject expired retransmissions rather than recreating deleted work. Explicit future retention extensions or pins must remain subject to quotas and permissions.
+The daemon lists every stored file and keeps it after its messages are archived, so the host's operator can still open it in the console. Files are deleted only when the operator clears those last used at least a chosen number of days ago, once or automatically. Clearing never removes a file that an undelivered outgoing message or an unread, unexpired incoming message needs. A session that asks for a cleared file gets `ATTACHMENT_CLEARED`. Delete abandoned staging files after a bounded recovery window, accounting for live transfers. Deduplication tombstones outlive message retention; reject expired retransmissions rather than recreating deleted work.
 
-Use bounded host, peer, and session quotas, including staging/reserved space, to prevent disk exhaustion. Reserve capacity before admission and release it on failure. Disk-full and quota errors produce no durable receipt or visible partial message. Sender retries transient capacity errors until TTL; structural violations are rejected. Status distinguishes temporary transfer errors from terminal rejection/expiry. Queue limits and retention must be visible to the operator; never evict pending attachment bytes silently to satisfy quota.
+A full disk produces no durable receipt or visible partial message. It is reported as the retryable `STORAGE_UNAVAILABLE`, and the sender retries until TTL; structural violations are rejected. Status distinguishes temporary transfer errors from terminal rejection/expiry.
 
 ## Acceptance checks
 
@@ -114,5 +113,5 @@ Use bounded host, peer, and session quotas, including staging/reserved space, to
 - Reject oversized payloads, conflicting retry manifests, and missing/extra multipart parts.
 - Deny reads by unrelated sessions, including when they know a blob's hash.
 - Reject unsafe destination paths and overwrites; export with the receiving session's permissions.
-- Exhaust disk/quota; leave no visible partial deliverable and report a retryable error where appropriate.
-- Acknowledge and expire messages; retain copies for the published grace period, then reclaim only unreferenced bytes.
+- Exhaust the disk; leave no visible partial deliverable and report a retryable error where appropriate.
+- Acknowledge and expire messages; keep their files until the operator clears them, and never clear a file that pending mail needs.

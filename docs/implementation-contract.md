@@ -14,8 +14,8 @@ Export `Store`, constructed with `{ stateDir, nodeId, limits = LIMITS, now = () 
 - `applySnapshot(peerId,snapshot)` validates owner/records/revision and persists cache; returns `{applied:boolean}`.
 - `listSessions({query?,peer?,client_kind?,project?,limit?})` returns `{sessions, truncated}` with freshness and match metadata.
 - `Groups` in `src/groups.mjs` owns the managed room directory, authority records, and personal aliases. The Store's legacy roster methods preserve fixed-roster groups from earlier versions.
-- `reserveBytes(sessionId,totalBytes,physicalBytes=totalBytes,copies=1)` returns a reservation ID. Logical bytes count each delivery copy. Use `releaseReservation(id)` to release it.
-- `putMessage({direction,envelope,stagedAttachments=[],reservationId})` durably promotes private staging paths and commits metadata; returns `{id,status,attachment_ids,...}`. Direction is `outbox` or `inbox`. Ownership is sender/recipient respectively. Incoming duplicates are idempotent on sender+id and conflicting envelopes throw 409. Each staged attachment is its manifest descriptor plus `path` within store staging. Only receive-ready messages are committed. Host/session storage quotas include reservations and logical retained attachments respectively.
+- `reserveBytes(sessionId,totalBytes,physicalBytes=totalBytes,copies=1)` records a transfer in progress and returns a reservation ID. There is no storage quota. Logical bytes count each delivery copy. Use `releaseReservation(id)` to release it.
+- `putMessage({direction,envelope,stagedAttachments=[],reservationId})` durably promotes private staging paths and commits metadata; returns `{id,status,attachment_ids,...}`. Direction is `outbox` or `inbox`. Ownership is sender/recipient respectively. Incoming duplicates are idempotent on sender+id and conflicting envelopes throw 409. Each staged attachment is its manifest descriptor plus `path` within store staging. Only receive-ready messages are committed.
 - `putMessages({direction:'outbox',envelopes,stagedAttachments,reservationId})` commits one group send's outbox rows together using the shared manifest and staged bytes.
 - `receive(sessionId,{limit=20,leaseSeconds=60})` returns `{messages:[{...envelope,delivery_token,retain_until}],...}`.
 - `ack(sessionId,messageId,deliveryToken)` returns receipt; valid acknowledgments are idempotent.
@@ -26,7 +26,8 @@ Export `Store`, constructed with `{ stateDir, nodeId, limits = LIMITS, now = () 
 - `listCodexWakeSessions()` finds open main Codex sessions with receivable inbox mail awaiting inline delivery. `claimCodexNotice` excludes concurrent hook delivery of that batch. `completeCodexNotice` records successful queueing and releases the claim. `ackInline` acknowledges mail by reference within the authenticated session.
 - `dueOutbox(limit=20)` returns complete envelopes with `attempts`, `next_attempt_at`, and `status`; queued/retry and persisted_remote records needing receipt reconciliation are included.
 - `setDeliveryResult(messageId,{status,error?,retryAt?})` updates own outbox, including attempts/backoff and acknowledgment retention.
-- `maintenance()` expires messages, expires delivery leases, cleans orphaned/stale staging and unreferenced blobs after retention. `close()` closes DB.
+- `attachmentUsage(days)`, `clearAttachments(days)`, and `setAutoClearDays(days|null)` report and clear stored files by age. Files that pending mail needs are kept.
+- `maintenance()` expires messages, expires delivery leases, cleans stale staging and unlisted blobs, and applies automatic attachment clearing at most hourly. `close()` closes DB.
 
 ## Transport (`src/transport.mjs`)
 

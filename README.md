@@ -296,17 +296,20 @@ Even when configured with an external LAN or Tailscale listener, the daemon star
 | Attachment size per file | 10 MiB |
 | Total attachment bytes per message | 32 MiB |
 | Attachments per message | 8 |
-| Physical attachment storage per host | 1 GiB |
-| Retained logical attachment bytes per session | 256 MiB |
+| Stored attachments | Unlimited, kept until you clear them |
 | JSON message envelope | 64 KiB |
 | Message TTL | 24 hours |
 | Maximum message TTL | 7 days |
-| Attachment retention | 7 days after acknowledgment or expiry |
+| Sessions can export an attachment | Until 7 days after acknowledgment or expiry |
 | Conversation history | Unlimited, compressed |
 | Receive lease | 60 seconds |
 | Retained group rosters per session | 256 |
 
-Inspect each message's `retain_until` for its actual retention deadline. Reservations and retained attachments count against storage quotas. After the retention deadline, maintenance moves each settled message out of the delivery queue into compressed conversation history. History has no message-count limit, and the console keeps showing it. Attachment names and sizes stay in history; the attachment bytes are removed with the queued copy once no retained message references them. `parler info` reports the archived message count and compressed size under `storage.history`. Set `--ttl-seconds` when sending to change a message's TTL within the supported maximum. These defaults live in `src/common.mjs`; persisted host settings live in private `config.json` and are validated at daemon startup. Transfer limits can be lowered but cannot exceed the v0 protocol maxima.
+Inspect each message's `retain_until` for its actual retention deadline. Attachment storage has no quota, so free disk space is the only limit. After the retention deadline, maintenance moves each settled message out of the delivery queue into compressed conversation history. History has no message-count limit, and the console keeps showing it. Sessions can export an attachment until that deadline. The console can open it for as long as the file is stored on this host.
+
+To free disk space, open the console menu and choose **Settings**. Set an age in days (7 by default) and clear older files, or keep clearing them automatically, which is off by default. A file's age counts from the last message that carried it. Files needed by messages that are still waiting to be delivered or read are kept, and messages always keep the file's name and size. Clearing affects only this host and cannot be undone.
+
+`parler info` reports the archived message count and compressed size under `storage.history`. Set `--ttl-seconds` when sending to change a message's TTL within the supported maximum. These defaults live in `src/common.mjs`; persisted host settings live in private `config.json` and are validated at daemon startup. Transfer limits can be lowered but cannot exceed the v0 protocol maxima.
 
 ## Private-network boundary
 

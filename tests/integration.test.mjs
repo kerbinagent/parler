@@ -351,9 +351,9 @@ test('attachments enforce per-file/combined limits and integrity before inbox vi
   assert.equal((await local(b, 'GET', `/local/messages/${corrupt.id}`, undefined, recipient.token)).status, 404);
 });
 
-test('an attachment retry succeeds when its original delivery filled host and session quotas', { timeout: 20_000 }, async t => {
+test('an attachment retry returns its existing receipt and stores the bytes once', { timeout: 20_000 }, async t => {
   const bytes = Buffer.alloc(32, 'q');
-  const [a, b] = await fixture(t, 2, { limits: { hostBytes: bytes.length, sessionBytes: bytes.length } });
+  const [a, b] = await fixture(t, 2);
   const { aToB } = await pair(a, b);
   const sender = await register(a, 'codex', 'Quota sender');
   const recipient = await register(b, 'claude-code', 'Quota receiver');
@@ -370,7 +370,6 @@ test('an attachment retry succeeds when its original delivery filled host and se
   const receipt = await send(message);
   assert.equal(b.daemon.store.hostBytes(), bytes.length);
   assert.equal(b.daemon.store.sessionBytes(recipient.session_id), bytes.length);
-  await assert.rejects(send({ ...message, id: randomUUID() }), error => error.code === 'QUOTA_EXCEEDED' && error.status === 507);
   const duplicate = await send(message);
   assert.equal(duplicate.id, receipt.id, 'A retry returns its existing durable receipt without reserving bytes again');
   assert.deepEqual(duplicate.attachment_ids, receipt.attachment_ids);
@@ -412,9 +411,9 @@ test('a foreground receive wakes for remote mail, redelivery, or its own deadlin
   assert.ok(performance.now() - start >= 990, 'An empty wait stays open until the requested timeout');
 });
 
-test('same-host attachment delivery wakes a waiting receiver and reuses stored bytes at full quota', { timeout: 20_000 }, async t => {
+test('same-host attachment delivery wakes a waiting receiver and reuses stored bytes', { timeout: 20_000 }, async t => {
   const bytes = Buffer.alloc(32, 'l');
-  const [node] = await fixture(t, 1, { limits: { hostBytes: bytes.length, sessionBytes: bytes.length } });
+  const [node] = await fixture(t, 1);
   const sender = await register(node, 'codex', 'Local sender');
   const recipient = await register(node, 'claude-code', 'Local researcher');
   const source = path.join(node.workspace, 'local.md');
@@ -1077,6 +1076,22 @@ test('the console sends pasted images and files, then serves retained bytes only
   assert.match(html.headers.get('content-disposition'), /^attachment; filename="notes <draft>.html"; filename\*=UTF-8''notes%20%3Cdraft%3E.html$/);
   assert.match(html.headers.get('content-security-policy'), /default-src 'none'/);
   assert.equal(node.daemon.store.stats().reserved_bytes, 0);
+
+  const storage = (days, auth = headers) => fetch(url + '/api/storage?days=' + days, { headers: auth });
+  const bytes = image.bytes.length + notes.bytes.length;
+  assert.equal((await storage(7, {})).status, 401);
+  assert.equal((await storage(0)).status, 400);
+  assert.deepEqual(await (await storage(7)).json(), { files: 2, bytes, auto_clear_days: null, clearable: { days: 7, files: 0, bytes: 0 } });
+  for (const [route, body] of [['clear', { older_than_days: 7 }], ['auto', { auto_clear_days: 7 }]]) {
+    assert.equal((await consolePost(node, '/api/storage/' + route, body)).status, 401);
+    for (const bad of [{}, { ...body, extra: 1 }, { [Object.keys(body)[0]]: 0 }, { [Object.keys(body)[0]]: '7' }]) {
+      assert.equal((await consolePost(node, '/api/storage/' + route, bad, headers)).status, 400);
+    }
+  }
+  assert.deepEqual(await (await consolePost(node, '/api/storage/clear', { older_than_days: 1 }, headers)).json(), { files: 0, bytes: 0 });
+  assert.deepEqual(await (await consolePost(node, '/api/storage/auto', { auto_clear_days: 30 }, headers)).json(), { auto_clear_days: 30 });
+  assert.equal((await (await storage(30)).json()).auto_clear_days, 30);
+  assert.deepEqual(await (await consolePost(node, '/api/storage/auto', { auto_clear_days: null }, headers)).json(), { auto_clear_days: null });
 });
 
 test('local mail works without the configured network interface and its listener recovers later', { timeout: 20_000 }, async t => {
